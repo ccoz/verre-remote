@@ -2,15 +2,81 @@ name: Build & Release
 
 on:
   push:
+    branches: [main]
     tags:
       - "v*"
   pull_request:
   workflow_dispatch:
+    inputs:
+      bump:
+        description: "Auto-increment release version from latest vX.Y.Z tag (starts at v0.0.1)"
+        type: choice
+        required: false
+        default: "patch"
+        options:
+          - "patch"
+          - "minor"
+          - "major"
+          - "none"
+      release_tag:
+        description: "Optional explicit tag override (e.g. v0.0.1; takes precedence over bump)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
 
 jobs:
+  prepare:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Determine release version (starting from v0.0.1)
+        id: version
+        run: |
+          PUBLISH="false"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            PUBLISH="true"
+          elif [[ -n "${{ github.event.inputs.release_tag }}" ]]; then
+            TAG="${{ github.event.inputs.release_tag }}"
+            PUBLISH="true"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${{ github.event.inputs.bump }}" != "none" ]]; then
+            BUMP="${{ github.event.inputs.bump }}"
+            LATEST=$(git tag -l 'v*.*.*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)
+            if [[ -z "$LATEST" ]]; then
+              TAG="v0.0.1"
+            else
+              VER="${LATEST#v}"
+              IFS='.' read -r MAJOR MINOR PATCH <<< "$VER"
+              case "$BUMP" in
+                major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
+                minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
+                patch) PATCH=$((PATCH + 1)) ;;
+              esac
+              TAG="v${MAJOR}.${MINOR}.${PATCH}"
+            fi
+            PUBLISH="true"
+          else
+            BASE=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+            TAG="v${BASE}-dev.${GITHUB_RUN_NUMBER}"
+          fi
+
+          VERSION="${TAG#v}"
+          # Strip any pre-release suffix for platform package version fields (e.g. MSI/Info.plist)
+          PKG_VERSION="${VERSION%%-*}"
+          echo "Resolved tag=${TAG} version=${PKG_VERSION} publish=${PUBLISH}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${PKG_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "publish=${PUBLISH}" >> "$GITHUB_OUTPUT"
+
   check:
     name: Test & Clippy
     runs-on: ubuntu-latest
@@ -19,36 +85,34 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
   package-macos:
     name: macOS .dmg (${{ matrix.arch }})
-    needs: check
+    needs: [prepare, check]
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: arm64
-            os: macos-latest
+            target: aarch64-apple-darwin
           - arch: x64
-            os: macos-15-intel
-    runs-on: ${{ matrix.os }}
+            target: x86_64-apple-darwin
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Resolve version
-        id: ver
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
-          else
-            echo "version=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')" >> "$GITHUB_OUTPUT"
-          fi
-      - run: cargo build --release --bin verre-remote
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-${{ matrix.arch }}
+      - run: cargo build --release --target ${{ matrix.target }} --bin verre-remote
       - run: chmod +x packaging/scripts/package-macos.sh
-      - run: ./packaging/scripts/package-macos.sh "${{ steps.ver.outputs.version }}" "${{ matrix.arch }}"
+      - run: ./packaging/scripts/package-macos.sh "${{ needs.prepare.outputs.version }}" "${{ matrix.arch }}" "target/${{ matrix.target }}/release/verre-remote"
       - uses: actions/upload-artifact@v4
         with:
           name: macos-${{ matrix.arch }}
@@ -56,25 +120,18 @@ jobs:
 
   package-windows:
     name: Windows .msi & .zip (x64)
-    needs: check
+    needs: [prepare, check]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Resolve version
-        id: ver
-        shell: pwsh
-        run: |
-          if ($env:GITHUB_REF -like "refs/tags/v*") {
-            $v = $env:GITHUB_REF -replace '^refs/tags/v', ''
-          } else {
-            $v = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
-          }
-          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x64
       - run: cargo build --release --bin verre-remote
       - name: Package MSI and portable ZIP
         shell: pwsh
-        run: ./packaging/scripts/package-windows.ps1 -Version "${{ steps.ver.outputs.version }}" -Arch x64
+        run: ./packaging/scripts/package-windows.ps1 -Version "${{ needs.prepare.outputs.version }}" -Arch x64
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x64
@@ -84,22 +141,17 @@ jobs:
 
   package-linux:
     name: Linux .deb & .tar.gz (amd64)
-    needs: check
+    needs: [prepare, check]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Resolve version
-        id: ver
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
-          else
-            echo "version=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')" >> "$GITHUB_OUTPUT"
-          fi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-amd64
       - run: cargo build --release --bin verre-remote
       - run: chmod +x packaging/scripts/package-linux.sh
-      - run: ./packaging/scripts/package-linux.sh "${{ steps.ver.outputs.version }}" amd64
+      - run: ./packaging/scripts/package-linux.sh "${{ needs.prepare.outputs.version }}" amd64
       - uses: actions/upload-artifact@v4
         with:
           name: linux-amd64
@@ -108,15 +160,23 @@ jobs:
             dist/*.tar.gz
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [package-macos, package-windows, package-linux]
+    name: Publish GitHub Release
+    if: needs.prepare.outputs.publish == 'true'
+    needs: [prepare, package-macos, package-windows, package-linux]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
+      - name: Generate SHA256 checksums
+        working-directory: artifacts
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
       - uses: softprops/action-gh-release@v2
         with:
-          files: artifacts/*
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: Verre Remote ${{ needs.prepare.outputs.tag }}
           generate_release_notes: true
+          files: artifacts/*

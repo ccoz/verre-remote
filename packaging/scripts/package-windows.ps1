@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.1.0",
+    [string]$Version = "0.0.1",
     [string]$Arch = "x64",
     [string]$BinPath = ""
 )
@@ -18,10 +18,15 @@ if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
 Compress-Archive -Path $BinPath -DestinationPath $ZipPath
 Write-Host "Built $ZipPath"
 
-# MSI Installer via WiX v4
+# MSI Installer via WiX CLI
+$DotnetTools = Join-Path $env:USERPROFILE ".dotnet\tools"
+if (Test-Path $DotnetTools) {
+    $env:PATH = "$DotnetTools;$env:PATH"
+}
 if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
-    Write-Host "Installing WiX Toolset v4 CLI..."
+    Write-Host "Installing WiX Toolset CLI..."
     dotnet tool install --global wix --version 5.0.2
+    $env:PATH = "$DotnetTools;$env:PATH"
 }
 
 $WxsPath = Join-Path $RootDir "packaging\windows\verre-remote.wxs"

@@ -38,20 +38,20 @@ cargo build --release --bin verre-remote
 - **macOS (`.app` + `.dmg`)**:
   ```sh
   cargo build --release --bin verre-remote
-  ./packaging/scripts/package-macos.sh 0.1.0 arm64
-  # Output: dist/Verre-Remote-0.1.0-macos-arm64.dmg
+  ./packaging/scripts/package-macos.sh 0.0.1 arm64
+  # Output: dist/Verre-Remote-0.0.1-macos-arm64.dmg
   ```
 - **Windows (`.msi` via WiX v4 + portable `.zip`)**:
   ```powershell
   cargo build --release --bin verre-remote
-  .\packaging\scripts\package-windows.ps1 -Version 0.1.0 -Arch x64
-  # Output: dist\Verre-Remote-0.1.0-windows-x64.msi
+  .\packaging\scripts\package-windows.ps1 -Version 0.0.1 -Arch x64
+  # Output: dist\Verre-Remote-0.0.1-windows-x64.msi
   ```
 - **Linux (`.deb` + `.tar.gz`)**:
   ```sh
   cargo build --release --bin verre-remote
-  ./packaging/scripts/package-linux.sh 0.1.0 amd64
-  # Output: dist/verre-remote_0.1.0_amd64.deb
+  ./packaging/scripts/package-linux.sh 0.0.1 amd64
+  # Output: dist/verre-remote_0.0.1_amd64.deb
   ```
 
 ### Alternative: `cargo-packager`

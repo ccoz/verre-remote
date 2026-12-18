@@ -1,0 +1,537 @@
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        State,
+    },
+    response::IntoResponse,
+    routing::{get, post},
+    Json, Router,
+};
+use cpui_test::{Harness, Role, Setup};
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use verre_client::ConnectionState;
+use verre_proto::{
+    rpc::{
+        AgentsResult, AppInfo, AuthSession, GitDiffResult, GitFileChange, GitStatusResult,
+        ProjectsResult, RpcRequest, RpcResponse, ThreadOpenResult, ThreadsListResult,
+    },
+    AgentAuth, AgentCapabilities, AgentInfo, AgentKind, AuthState, ConfigCategory, ConfigChoice,
+    ConfigOption, ContentBlock, InteractionRequest, Item, ItemKind, PermissionOption,
+    PermissionOptionKind, Project, RequestBody, SlashCommand, ThreadSource, ThreadStatus,
+    ThreadSummary, ThreadUsage, PROTOCOL_VERSION,
+};
+
+use crate::{
+    app::VerreRemoteApp,
+    hosts::{ConfigStore, HostProfile},
+    i18n::{install_translations, translations, LanguagePref},
+    ui::{composer::unrecognized_slash_command, hosts_dialog::PairFormState, ordered_options},
+};
+
+static LANG_LOCK: Mutex<()> = Mutex::new(());
+
+#[test]
+fn fluent_translations_are_complete_and_valid() {
+    let issues = translations().check();
+    assert!(
+        issues.is_empty(),
+        "translation check found issues: {issues:#?}"
+    );
+}
+
+#[test]
+fn chinese_locale_renders_localized_ui() {
+    let _guard = LANG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    install_translations();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = ConfigStore::load_from(dir.path().join("config.json"));
+    store.config.language = LanguagePref::ZhCn;
+    let app = VerreRemoteApp::new(store, None, None).unwrap();
+    let mut harness = Harness::with(Setup::new().size(1200, 780), app);
+
+    assert!(harness.find(Role::Button, "配对远程主机").is_some());
+    assert!(harness.find(Role::Button, "设置").is_some());
+    harness.click(Role::Button, "配对远程主机");
+    harness.frame();
+    assert!(harness.find(Role::Button, "配对并连接").is_some());
+}
+
+#[test]
+fn config_store_persists_and_switches_hosts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let mut store = ConfigStore::load_from(path.clone());
+    assert!(store.active_host().is_none());
+
+    store.upsert_host(HostProfile {
+        id: "h1".into(),
+        name: "workstation".into(),
+        url: "https://workstation.tailnet.ts.net:8443".into(),
+        session: "0123456789abcdef0123456789abcdef.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+        device_name: "Laptop".into(),
+        manage_host: true,
+        last_connected_at: Some(1234),
+    });
+
+    let reloaded = ConfigStore::load_from(path);
+    assert_eq!(reloaded.config.hosts.len(), 1);
+    assert_eq!(
+        reloaded.active_host().map(|h| h.name.as_str()),
+        Some("workstation")
+    );
+    assert!(reloaded.active_host().unwrap().manage_host);
+}
+
+#[test]
+fn pair_form_extracts_code_from_pair_url() {
+    let mut form = PairFormState::default();
+    form.prefill_input("http://192.168.1.50:47600/#pair=abcd1234");
+    assert_eq!(form.address, "http://192.168.1.50:47600");
+    assert_eq!(form.code, "abcd1234");
+}
+
+#[test]
+fn option_slots_keep_fixed_verre_order() {
+    let opts = vec![
+        ConfigOption {
+            id: "mode".into(),
+            name: "Mode".into(),
+            description: None,
+            category: ConfigCategory::Mode,
+            current_value: "ask".into(),
+            choices: vec![],
+        },
+        ConfigOption {
+            id: "other".into(),
+            name: "Other".into(),
+            description: None,
+            category: ConfigCategory::Other,
+            current_value: "x".into(),
+            choices: vec![],
+        },
+        ConfigOption {
+            id: "model".into(),
+            name: "Model".into(),
+            description: None,
+            category: ConfigCategory::Model,
+            current_value: "sonnet".into(),
+            choices: vec![],
+        },
+        ConfigOption {
+            id: "think".into(),
+            name: "Thinking".into(),
+            description: None,
+            category: ConfigCategory::ThoughtLevel,
+            current_value: "medium".into(),
+            choices: vec![],
+        },
+    ];
+    let ordered: Vec<&str> = ordered_options(&opts)
+        .iter()
+        .map(|o| o.id.as_str())
+        .collect();
+    assert_eq!(ordered, vec!["model", "think", "mode", "other"]);
+}
+
+#[test]
+fn slash_command_detection_flags_unknown_and_accepts_known() {
+    let cmds = vec![
+        SlashCommand {
+            native: Some(true),
+            name: "compact".into(),
+            description: None,
+            input_hint: None,
+        },
+        SlashCommand {
+            native: None,
+            name: "review".into(),
+            description: None,
+            input_hint: None,
+        },
+    ];
+    assert_eq!(unrecognized_slash_command("/compact", &cmds), None);
+    assert_eq!(
+        unrecognized_slash_command("/Compact", &cmds),
+        Some("Compact")
+    );
+    assert_eq!(unrecognized_slash_command("/REVIEW", &cmds), None);
+    assert_eq!(
+        unrecognized_slash_command("/unknown arg", &cmds),
+        Some("unknown")
+    );
+    assert_eq!(unrecognized_slash_command("hello /world", &cmds), None);
+}
+
+#[test]
+fn headless_ui_shows_welcome_and_opens_pair_dialog() {
+    let _guard = LANG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    install_translations();
+    cpui::i18n::set_language("en-US");
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = ConfigStore::load_from(dir.path().join("config.json"));
+    store.config.language = LanguagePref::EnUs;
+    let app = VerreRemoteApp::new(store, None, None).unwrap();
+    let mut harness = Harness::with(Setup::new().size(1200, 780), app);
+
+    let btn = harness
+        .find(Role::Button, "Pair a remote host")
+        .expect("welcome button");
+    let bounds = btn.node.bounds();
+    harness.click(Role::Button, "Pair a remote host");
+    harness.frame();
+    let names: Vec<_> = harness
+        .all(Role::Button)
+        .into_iter()
+        .filter_map(|e| e.name().map(str::to_owned))
+        .collect();
+    assert!(
+        harness.find(Role::Button, "Pair & Connect").is_some(),
+        "bounds={bounds:?}, buttons visible after click: {names:?}"
+    );
+}
+
+#[derive(Default)]
+struct MockServerState {
+    approved: Mutex<Vec<String>>,
+    sent_messages: Mutex<Vec<String>>,
+}
+
+async fn spawn_mock_verre_server() -> (String, Arc<MockServerState>) {
+    let state = Arc::new(MockServerState::default());
+    let router = Router::new()
+        .route(
+            "/api/health",
+            get(|| async { Json(json!({ "ok": true, "version": "0.7.4" })) }),
+        )
+        .route(
+            "/api/auth/pair",
+            post(|Json(body): Json<Value>| async move {
+                let proposed = body
+                    .get("proposedSession")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        "00112233445566778899aabbccddeeff.00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff".into()
+                    });
+                Json(AuthSession {
+                    session: proposed,
+                    remote_client: true,
+                })
+            }),
+        )
+        .route("/api/ws", get(mock_ws_upgrade))
+        .with_state(state.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (format!("http://{addr}"), state)
+}
+
+async fn mock_ws_upgrade(
+    State(state): State<Arc<MockServerState>>,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_mock_ws(socket, state))
+}
+
+async fn handle_mock_ws(mut socket: WebSocket, state: Arc<MockServerState>) {
+    let thread = ThreadSummary {
+        id: "claude:sess-1".into(),
+        agent_id: "claude".into(),
+        native_id: "sess-1".into(),
+        title: "Refactor remote client".into(),
+        preview: Some("Let's inspect the architecture".into()),
+        cwd: Some("/workspace/demo".into()),
+        created_at: Some(1_700_000_000_000),
+        updated_at: 1_700_000_100_000,
+        source: ThreadSource::Verre,
+        origin: None,
+        status: ThreadStatus::AwaitingInput,
+        live: true,
+        resumable: true,
+        parent: None,
+        child_count: 0,
+        model: Some("claude-sonnet".into()),
+        archived: false,
+        pinned: false,
+        internal: false,
+        unseen_failure_id: None,
+    };
+
+    while let Some(Ok(Message::Text(text))) = socket.recv().await {
+        let Ok(req) = serde_json::from_str::<RpcRequest>(&text) else {
+            continue;
+        };
+        let result = match req.method.as_str() {
+            "app.hello" => serde_json::to_value(AppInfo {
+                version: "0.7.4".into(),
+                protocol_version: PROTOCOL_VERSION,
+                platform: "linux".into(),
+                hostname: "remote-box".into(),
+                home_dir: "/home/dev".into(),
+                data_dir: "/home/dev/.verre".into(),
+                quick_chat_dirs: vec![],
+                builtin_agent_ids: vec!["claude".into()],
+                manage_host: false,
+                remote_client: true,
+                index_error: None,
+            })
+            .unwrap(),
+            "agents.list" => serde_json::to_value(AgentsResult {
+                agents: vec![AgentInfo {
+                    id: "claude".into(),
+                    name: "Claude Code".into(),
+                    kind: AgentKind::Claude,
+                    installed: true,
+                    path: Some("/usr/local/bin/claude".into()),
+                    version: Some("1.0.0".into()),
+                    auth: AgentAuth {
+                        state: AuthState::Ok,
+                        methods: vec![],
+                        account: Some("Pro".into()),
+                        provider: None,
+                        endpoint: None,
+                    },
+                    capabilities: AgentCapabilities {
+                        image_input: true,
+                        mid_turn_input: false,
+                        resume: true,
+                        list_sessions: true,
+                        ..Default::default()
+                    },
+                    error: None,
+                    rate_limits: vec![],
+                    rate_limits_updated_at: None,
+                    rate_limits_source: None,
+                    rate_limits_external: false,
+                }],
+            })
+            .unwrap(),
+            "projects.list" => serde_json::to_value(ProjectsResult {
+                projects: vec![Project {
+                    path: "/workspace/demo".into(),
+                    name: "demo".into(),
+                    exists: true,
+                    pinned: false,
+                    hidden: false,
+                    added: true,
+                    thread_count: 1,
+                    last_activity_at: Some(1_700_000_100_000),
+                    root_thread_count: 1,
+                    last_root_activity_at: Some(1_700_000_100_000),
+                }],
+            })
+            .unwrap(),
+            "threads.list" | "threads.active" => serde_json::to_value(ThreadsListResult {
+                threads: vec![thread.clone()],
+                next_cursor: None,
+            })
+            .unwrap(),
+            "threads.open" => serde_json::to_value(ThreadOpenResult {
+                thread: thread.clone(),
+                items: vec![
+                    Item {
+                        id: "i1".into(),
+                        ordinal: 1,
+                        ts: Some(1_700_000_000_000),
+                        turn_id: Some("t1".into()),
+                        kind: ItemKind::UserMessage {
+                            content: vec![ContentBlock::Text {
+                                text: "Check git status".into(),
+                            }],
+                        },
+                    },
+                    Item {
+                        id: "i2".into(),
+                        ordinal: 2,
+                        ts: Some(1_700_000_050_000),
+                        turn_id: Some("t1".into()),
+                        kind: ItemKind::AgentMessage {
+                            text: "Here is a **Markdown** reply:\n\n```rust\nfn main() {}\n```"
+                                .into(),
+                            streaming: false,
+                        },
+                    },
+                    Item {
+                        id: "i3".into(),
+                        ordinal: 3,
+                        ts: Some(1_700_000_060_000),
+                        turn_id: Some("t1".into()),
+                        kind: ItemKind::Request(InteractionRequest {
+                            request_id: "req-1".into(),
+                            call_id: None,
+                            title: "Run cargo test".into(),
+                            detail: Some("cargo test --workspace".into()),
+                            body: RequestBody::Permission {
+                                options: vec![PermissionOption {
+                                    id: "allow".into(),
+                                    label: "Allow once".into(),
+                                    kind: PermissionOptionKind::AllowOnce,
+                                }],
+                            },
+                            resolution: None,
+                        }),
+                    },
+                ],
+                has_more: false,
+                seq: 3,
+                options: vec![ConfigOption {
+                    id: "model".into(),
+                    name: "Model".into(),
+                    description: None,
+                    category: ConfigCategory::Model,
+                    current_value: "claude-sonnet".into(),
+                    choices: vec![ConfigChoice {
+                        value: "claude-sonnet".into(),
+                        name: "Claude Sonnet".into(),
+                        description: None,
+                        group: None,
+                        danger: false,
+                    }],
+                }],
+                commands: vec![],
+                usage: ThreadUsage::default(),
+                queue: vec![],
+            })
+            .unwrap(),
+            "threads.respond" => {
+                if let Some(rid) = req.params.get("requestId").and_then(|v| v.as_str()) {
+                    state.approved.lock().unwrap().push(rid.to_owned());
+                }
+                json!({})
+            }
+            "threads.send" => {
+                if let Some(tid) = req.params.get("threadId").and_then(|v| v.as_str()) {
+                    state.sent_messages.lock().unwrap().push(tid.to_owned());
+                }
+                json!({})
+            }
+            "workspace.gitStatus" => serde_json::to_value(GitStatusResult {
+                is_repo: true,
+                root: Some("/workspace/demo".into()),
+                branch: Some("main".into()),
+                dirty: true,
+                files: vec![GitFileChange {
+                    path: "src/lib.rs".into(),
+                    status: "modified".into(),
+                    additions: Some(2),
+                    deletions: Some(1),
+                }],
+            })
+            .unwrap(),
+            "workspace.gitDiff" => serde_json::to_value(GitDiffResult {
+                path: "src/lib.rs".into(),
+                old_text: None,
+                new_text: None,
+                diff: Some("@@ -1,2 +1,3 @@\n-old\n+new\n+line".into()),
+                binary: false,
+                truncated: false,
+            })
+            .unwrap(),
+            _ => json!({}),
+        };
+
+        let resp = RpcResponse {
+            id: req.id,
+            result: Some(result),
+            error: None,
+        };
+        let _ = socket
+            .send(Message::Text(serde_json::to_string(&resp).unwrap().into()))
+            .await;
+    }
+}
+
+#[test]
+fn end_to_end_connect_open_thread_approve_and_view_git_diff() {
+    let _guard = LANG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    install_translations();
+    cpui::i18n::set_language("en-US");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (base_url, mock_state) = rt.block_on(spawn_mock_verre_server());
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = ConfigStore::load_from(dir.path().join("config.json"));
+    store.config.language = LanguagePref::EnUs;
+    store.upsert_host(HostProfile {
+        id: "mock".into(),
+        name: "mock-host".into(),
+        url: base_url,
+        session: "00112233445566778899aabbccddeeff.00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff".into(),
+        device_name: "Test Client".into(),
+        manage_host: false,
+        last_connected_at: None,
+    });
+
+    let mut app = VerreRemoteApp::new(store, None, None).unwrap();
+    app.connect_active_host();
+    let mut harness = Harness::with(Setup::new().size(1280, 820), app);
+
+    // Wait for WS handshake and initial snapshot
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(50));
+        harness.frame();
+        if matches!(harness.app.connection, ConnectionState::Connected { .. })
+            && !harness.app.threads.is_empty()
+        {
+            break;
+        }
+    }
+    assert!(matches!(
+        harness.app.connection,
+        ConnectionState::Connected { .. }
+    ));
+    assert_eq!(harness.app.threads.len(), 1);
+
+    // Open thread and wait for timeline
+    harness.app.bridge.open_thread("claude:sess-1".into());
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(40));
+        harness.frame();
+        if harness.app.timelines.contains_key("claude:sess-1") {
+            break;
+        }
+    }
+    assert!(harness.app.timelines.contains_key("claude:sess-1"));
+
+    // Approval card button should be visible and clickable
+    assert!(harness.find(Role::Button, "Allow once").is_some());
+    harness.click(Role::Button, "Allow once");
+
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(30));
+        if !mock_state.approved.lock().unwrap().is_empty() {
+            break;
+        }
+    }
+    assert_eq!(mock_state.approved.lock().unwrap().as_slice(), &["req-1"]);
+
+    // Open Git drawer and verify branch + changed file render
+    harness.click(Role::Button, "Git");
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(30));
+        harness.frame();
+        if harness.app.drawer.git_status.is_some() {
+            break;
+        }
+    }
+    assert!(harness.app.drawer.open);
+    assert!(harness
+        .app
+        .drawer
+        .git_status
+        .as_ref()
+        .is_some_and(|r| r.is_ok()));
+}

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Verre Remote
+Comment=Lightweight native CPUI remote client for Verre
+Comment[zh_CN]=轻量级原生 CPUI 远程 Verre 控制客户端
+Exec=verre-remote %u
+Icon=io.verre.remote
+Terminal=false
+Categories=Development;Utility;
+StartupWMClass=io.verre.remote

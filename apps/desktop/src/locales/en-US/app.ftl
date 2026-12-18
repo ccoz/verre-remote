@@ -1,0 +1,205 @@
+app-title = Verre Remote
+app-title-host = Verre Remote · { $host }
+
+# Common actions
+action-close = Close
+action-cancel = Cancel
+action-save = Save
+action-done = Done
+action-copy = Copy
+action-clear = Clear
+action-refresh = Refresh
+action-remove = Remove
+action-add = Add
+action-open = Open
+action-browse = Browse
+action-up = Up
+action-connect = Connect
+action-reconnect = Reconnect
+action-settings = Settings
+
+# Status
+status-idle = Idle
+status-running = Running
+status-awaiting-input = Needs input
+status-error = Error
+status-live = Live
+status-archived = Archived
+status-streaming = Streaming…
+
+# Sidebar
+sidebar-no-host = No host
+sidebar-new-chat = New chat
+sidebar-search-placeholder = Search threads…
+sidebar-all-projects = All projects
+sidebar-search-results = Search results ({ $count })
+sidebar-no-matches = No matching threads
+sidebar-empty-no-host = Pair a remote Verre host to view conversations.
+sidebar-empty-threads = No conversations here yet.
+sidebar-pinned = Pinned
+sidebar-recent = Recent
+sidebar-hide-archived = Hide archived ({ $count })
+sidebar-show-archived = Show archived ({ $count })
+sidebar-untitled = Untitled conversation
+sidebar-tooltip-reconnect = Reconnect to remote host
+sidebar-tooltip-refresh = Refresh threads and projects
+sidebar-tooltip-settings = Settings
+
+# Header
+header-new-conversation = New conversation
+header-manage-hosts = Manage hosts
+header-rename = Rename
+header-rename-tooltip = Rename conversation
+header-pin = Pin
+header-unpin = Unpin
+header-archive = Archive
+header-restore = Restore
+header-release = Release
+header-clear-error = Clear error
+header-git = Git
+header-files = Files
+header-raw = Raw
+
+# Welcome & empty states
+welcome-title = Connect to a remote Verre host
+welcome-desc = Control your remote Verre coding agents directly over Tailscale Serve, HTTPS reverse proxy, or private LAN — no browser or local agent runtime required.
+welcome-cta = Pair a remote host
+empty-select-title = Select a conversation
+empty-select-desc = Pick a thread from the sidebar or start a new conversation on your remote Verre host.
+loading-conversation = Loading conversation…
+
+# Connection banners
+banner-reconnecting = Reconnecting (attempt { $attempt }): { $reason }
+banner-auth-required = Authentication required: { $message }
+banner-repair = Re-pair
+banner-index-memory = Host history index running in memory: { $error }
+
+# New thread
+new-thread-heading = Start a remote conversation
+new-thread-desc = Choose the agent and workspace on your remote host. What you type goes directly to the native agent unchanged.
+new-thread-agent = Agent
+new-thread-workspace = Workspace folder
+new-thread-no-projects = (No known projects on host)
+new-thread-rate-limit = { $label }: { $percent }% used
+
+# Timeline
+timeline-load-earlier = Load earlier messages
+timeline-empty-title = No messages yet
+timeline-empty-desc = Send a prompt below to continue this session on the remote host.
+timeline-copied-response = Copied response
+timeline-copied-code = Copied code block
+timeline-copied-link = Copied link to clipboard
+timeline-thinking = Thinking…
+timeline-reasoning = Reasoning ({ $chars } chars)
+timeline-plan = Plan
+timeline-child-sessions = Child sessions:
+timeline-action-needed = Action needed
+timeline-approved = Approved ({ $id })
+timeline-answered = Answered ({ $count } item(s))
+timeline-cancelled = Cancelled
+timeline-submit-answers = Submit answers
+timeline-answer-placeholder = Type your answer…
+timeline-diff-truncated = … { $count } more lines truncated in inline view
+
+# Composer
+composer-queued = Queued ({ $count })
+composer-cancel-queued-tooltip = Cancel queued message
+composer-delivery-unconfirmed = Delivery unconfirmed: { $reason }
+composer-check-status = Check status
+composer-send-anyway = Send anyway
+composer-dismiss = Dismiss
+composer-readonly = This conversation is read-only history and cannot be resumed by this agent.
+composer-unknown-command = /{ $name } is not advertised by this agent and will be sent verbatim as plain text.
+composer-mentions-for = Mentions for @{ $query }
+composer-close-mentions-tooltip = Close mentions
+composer-placeholder-disconnected = Disconnected — reconnecting to remote host…
+composer-placeholder-steer = Send a mid-turn steering message… (Ctrl/Cmd+Enter to send)
+composer-placeholder-queue = Queue next message… (Ctrl/Cmd+Enter to queue)
+composer-placeholder-default = Message the remote agent… (@ to mention files, Ctrl/Cmd+Enter to send)
+composer-load-options = Load options
+composer-paste-image = Paste image
+composer-paste-image-tooltip = Attach image from clipboard
+composer-attached-image = Attached clipboard image
+composer-image-too-large = Clipboard image exceeds 8 MiB limit
+composer-no-clipboard-image = No image in clipboard
+composer-stop = Stop
+composer-send = Send
+composer-steer = Steer
+composer-queue = Queue
+
+# Hosts & pairing dialog
+hosts-dialog-title = Remote Verre Hosts
+hosts-paired = Paired hosts
+hosts-active = Active
+hosts-admin = Host admin
+hosts-remove-tooltip = Remove saved host
+hosts-pair-new = Pair a new host
+hosts-pair-hint = Paste a #pair= link from Verre Settings → Remote access, or enter the host URL (Tailscale Serve HTTPS, reverse proxy, or LAN HTTP) and one-time pairing code.
+hosts-address-label = Host address or pairing link
+hosts-address-placeholder = https://machine.tailnet.ts.net:8443 or http://192.168.1.10:47600/#pair=...
+hosts-code-label = Pairing code
+hosts-code-placeholder = One-time code
+hosts-device-label = Device name
+hosts-device-placeholder = My Laptop
+hosts-retry-tip = Tip: clicking Pair again reuses the same session proposal to recover safely if the host timed out after consuming the code.
+hosts-pairing = Pairing…
+hosts-pair-connect = Pair & Connect
+hosts-paired-toast = Paired with remote Verre host
+
+# Inspector drawer
+drawer-tab-git = Git
+drawer-tab-file = File
+drawer-tab-raw = Raw log
+drawer-close-tooltip = Close inspector
+drawer-no-workspace = No workspace
+drawer-no-workspace-git = Open a thread with a project directory to inspect Git status and diffs.
+drawer-no-workspace-file = Open a thread with a workspace folder to preview project files.
+drawer-refresh-git-tooltip = Refresh Git status
+drawer-loading-git = Loading Git status for { $cwd }…
+drawer-not-git = This directory is not a Git repository.
+drawer-git-clean = Working tree is clean.
+drawer-preview-file = Preview file
+drawer-binary-diff = Binary file — diff preview unavailable.
+drawer-no-diff = No diff content returned.
+drawer-diff-truncated = Diff was truncated by the host size limit.
+drawer-file-placeholder = Relative file path (e.g. Cargo.toml)
+drawer-file-empty = Enter a relative path above or click a file reference in the timeline.
+drawer-truncated = Truncated
+drawer-copied-file = Copied file content
+drawer-image-decode-failed = Image ({ $mime }) could not be decoded.
+drawer-pdf-hint = PDF preview is streamed directly from the remote host.
+drawer-download-pdf = Download PDF
+drawer-is-dir = This path is a directory on the remote host.
+drawer-no-thread = No open thread
+drawer-no-thread-raw = Open a thread to inspect its exact wire traffic with the native agent.
+drawer-raw-filter = Filter wire log…
+drawer-refresh-raw-tooltip = Refresh raw wire log
+drawer-loading-raw = Loading raw wire log…
+drawer-raw-empty = No wire log recorded for this session (not yet attached in Verre).
+
+# Settings dialog
+settings-title = Settings
+settings-appearance = Appearance
+settings-theme-system = System
+settings-theme-light = Light
+settings-theme-dark = Dark
+settings-language = Language
+settings-lang-system = Follow system
+settings-notifications-section = Notifications & Window
+settings-notifications-toggle = Desktop notifications (approvals, completed, failed)
+settings-tray-toggle = Keep running in system tray when window closes
+settings-connected-host = Connected Remote Host
+settings-host-meta-admin = Verre { $version } · { $hostname } ({ $platform }) · Host management enabled
+settings-host-meta-standard = Verre { $version } · { $hostname } ({ $platform }) · Standard paired device
+settings-revoke-self = Revoke this device on host
+settings-host-projects = Host Projects
+settings-project-path-placeholder = Absolute folder path on remote host
+settings-add-this-folder = Add this folder
+settings-manage-host-hint = Adding host directories requires an HTTPS Host Management pairing code. Manually added empty projects can still be removed.
+
+# Tray & notifications
+tray-open = Open Verre Remote
+tray-quit = Quit
+notify-approval-title = Approval needed
+notify-completed-title = Turn completed
+notify-failed-title = Session failed

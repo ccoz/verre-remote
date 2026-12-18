@@ -1,0 +1,29 @@
+name = "verre-remote"
+product-name = "Verre Remote"
+identifier = "io.verre.remote"
+version = "0.1.0"
+description = "Lightweight cross-platform native CPUI remote client for Verre"
+long-description = "Control remote Verre coding agents directly over Tailscale Serve, HTTPS reverse proxy, or private LAN — zero WebView, zero Node, single native binary."
+authors = ["Verre Contributors"]
+license-file = "LICENSE"
+category = "DeveloperTool"
+out-dir = "./dist"
+before-packaging-command = "cargo build --release --bin verre-remote"
+icons = [
+  "packaging/icons/32x32.png",
+  "packaging/icons/128x128.png",
+  "packaging/icons/256x256.png",
+  "packaging/icons/512x512.png",
+  "packaging/icons/icon.ico",
+  "packaging/icons/icon.icns",
+]
+
+[[binaries]]
+path = "target/release/verre-remote"
+main = true
+
+[macos]
+minimum-system-version = "12.0"
+
+[wix]
+upgrade-code = "8E4D2F4C-7C9E-4F27-9B61-1E56C4A3B7D9"

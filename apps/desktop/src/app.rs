@@ -1,0 +1,1599 @@
+use std::collections::{BTreeMap, HashMap};
+
+use cpui::{t, App, AppControl, Appearance, Bitmap, IconName, Options, Shortcut, Ui, Window};
+use cpui_desktop::{SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
+use cpui_notify::{Notification, Notifications};
+use verre_client::{AlertKind, ConnectionState, ThreadTimeline};
+use verre_proto::{
+    rpc::{AppInfo, SearchHit},
+    AgentInfo, ConfigOption, Project, SlashCommand, ThreadStatus, ThreadSummary,
+};
+
+use crate::{
+    bridge::{BridgeEvent, ClientBridge},
+    hosts::{now_ms, AppearancePref, ConfigStore, HostProfile},
+    i18n::{apply_language, LanguagePref},
+    theme::{dark_theme, light_theme},
+    ui::{
+        composer::{show_composer, ComposerAction, ComposerState, ComposerView, PendingRecovery},
+        drawer::{show_drawer, DrawerAction, DrawerState, DrawerTab},
+        hosts_dialog::{show_hosts_dialog, HostsDialogAction, PairFormState, HOSTS_DIALOG_KEY},
+        settings_dialog::{
+            show_settings_dialog, SettingsAction, SettingsState, SETTINGS_DIALOG_KEY,
+        },
+        short_path,
+        sidebar::{show_sidebar, SidebarAction, SidebarView},
+        status_label,
+        timeline::{show_timeline, QuestionDrafts, TimelineAction},
+    },
+};
+
+#[derive(Default)]
+struct NewThreadForm {
+    agent_id: String,
+    cwd: String,
+    options: Vec<ConfigOption>,
+    commands: Vec<SlashCommand>,
+    selected_options: BTreeMap<String, String>,
+    needs_session: bool,
+    options_loaded_for: Option<(String, String)>,
+}
+
+pub struct VerreRemoteApp {
+    pub(crate) config_store: ConfigStore,
+    pub(crate) bridge: ClientBridge,
+    single_instance: Option<SingleInstance>,
+    tray: Option<Tray>,
+    tray_tried: bool,
+    notifications: Option<Notifications>,
+    notifications_tried: bool,
+    theme_initialized: bool,
+
+    // Remote state
+    pub(crate) connection: ConnectionState,
+    pub(crate) app_info: Option<AppInfo>,
+    pub(crate) agents: Vec<AgentInfo>,
+    pub(crate) projects: Vec<Project>,
+    pub(crate) threads: Vec<ThreadSummary>,
+    pub(crate) timelines: HashMap<String, ThreadTimeline>,
+
+    // View state
+    pub(crate) selected_project: Option<String>,
+    pub(crate) active_thread_id: Option<String>,
+    pub(crate) creating_new_thread: bool,
+    new_thread: NewThreadForm,
+    pub(crate) search_query: String,
+    pub(crate) search_hits: Option<Vec<SearchHit>>,
+    pub(crate) show_archived: bool,
+    pub(crate) composer: ComposerState,
+    pub(crate) question_drafts: QuestionDrafts,
+    pub(crate) drawer: DrawerState,
+    pub(crate) pair_form: PairFormState,
+    pub(crate) settings_state: SettingsState,
+
+    // Inline thread rename state
+    renaming_thread_id: Option<String>,
+    rename_draft: String,
+
+    // Pending toasts from async bridge events
+    pending_toasts: Vec<(bool, String)>,
+    pending_open_hosts_dialog: bool,
+    pending_close_hosts_dialog: bool,
+    last_visible: bool,
+    window_minimized_or_hidden: bool,
+    initial_connect_done: bool,
+}
+
+impl VerreRemoteApp {
+    pub fn new(
+        config_store: ConfigStore,
+        single_instance: Option<SingleInstance>,
+        initial_pair_link: Option<String>,
+    ) -> Result<Self, String> {
+        let bridge = ClientBridge::new()?;
+        let mut app = Self {
+            config_store,
+            bridge,
+            single_instance,
+            tray: None,
+            tray_tried: false,
+            notifications: None,
+            notifications_tried: false,
+            theme_initialized: false,
+            connection: ConnectionState::Disconnected,
+            app_info: None,
+            agents: Vec::new(),
+            projects: Vec::new(),
+            threads: Vec::new(),
+            timelines: HashMap::new(),
+            selected_project: None,
+            active_thread_id: None,
+            creating_new_thread: false,
+            new_thread: NewThreadForm::default(),
+            search_query: String::new(),
+            search_hits: None,
+            show_archived: false,
+            composer: ComposerState::default(),
+            question_drafts: QuestionDrafts::default(),
+            drawer: DrawerState::default(),
+            pair_form: PairFormState::default(),
+            settings_state: SettingsState::default(),
+            renaming_thread_id: None,
+            rename_draft: String::new(),
+            pending_toasts: Vec::new(),
+            pending_open_hosts_dialog: false,
+            pending_close_hosts_dialog: false,
+            last_visible: true,
+            window_minimized_or_hidden: false,
+            initial_connect_done: false,
+        };
+        if let Some(link) = initial_pair_link {
+            app.pair_form.prefill_input(&link);
+            app.pending_open_hosts_dialog = true;
+        }
+        Ok(app)
+    }
+
+    pub fn connect_active_host(&mut self) {
+        self.reset_remote_session_state();
+        if let Some(host) = self.config_store.active_host().cloned() {
+            self.connection = ConnectionState::Connecting;
+            self.bridge.connect(host);
+        }
+    }
+
+    fn reset_remote_session_state(&mut self) {
+        self.connection = ConnectionState::Disconnected;
+        self.app_info = None;
+        self.agents.clear();
+        self.projects.clear();
+        self.threads.clear();
+        self.timelines.clear();
+        self.active_thread_id = None;
+        self.selected_project = None;
+        self.search_hits = None;
+        self.creating_new_thread = false;
+        self.new_thread = NewThreadForm::default();
+        self.drawer = DrawerState::default();
+        self.settings_state = SettingsState::default();
+        self.renaming_thread_id = None;
+    }
+
+    fn drain_bridge(&mut self) {
+        let active_id = self.config_store.config.active_host_id.clone();
+        let events = self.bridge.drain_events();
+        for ev in events {
+            match ev {
+                BridgeEvent::Connection { host_id, state } => {
+                    if active_id.as_deref() == Some(host_id.as_str()) {
+                        self.connection = state;
+                    }
+                }
+                BridgeEvent::AppInfo { host_id, info } => {
+                    if active_id.as_deref() == Some(host_id.as_str()) {
+                        self.config_store.mark_connected(
+                            &host_id,
+                            Some(&info.hostname),
+                            info.manage_host,
+                        );
+                        self.app_info = Some(info);
+                    }
+                }
+                BridgeEvent::Snapshot {
+                    host_id,
+                    agents,
+                    projects,
+                    threads,
+                } => {
+                    if active_id.as_deref() == Some(host_id.as_str()) {
+                        self.agents = agents;
+                        self.projects = projects;
+                        self.threads = threads;
+                        self.ensure_new_thread_defaults();
+                    }
+                }
+                BridgeEvent::TimelineUpdated {
+                    host_id,
+                    thread_id,
+                    timeline,
+                } => {
+                    if active_id.as_deref() == Some(host_id.as_str()) {
+                        self.timelines.insert(thread_id, *timeline);
+                    }
+                }
+                BridgeEvent::ThreadOpened { host_id, result } => {
+                    if active_id.as_deref() != Some(host_id.as_str()) {
+                        continue;
+                    }
+                    match result {
+                        Ok(open) => {
+                            let tid = open.thread.id.clone();
+                            let tl = ThreadTimeline::from_open(*open);
+                            let cwd = tl.thread.cwd.clone();
+                            let agent_id = tl.thread.agent_id.clone();
+                            self.timelines.insert(tid.clone(), tl);
+                            self.active_thread_id = Some(tid);
+                            self.creating_new_thread = false;
+                            if let Some(cwd) = cwd {
+                                if self
+                                    .agents
+                                    .iter()
+                                    .any(|a| a.id == agent_id && a.capabilities.mention_targets)
+                                {
+                                    self.bridge.load_agent_mentions(agent_id, cwd);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            self.pending_toasts
+                                .push((true, format!("Could not open thread: {err}")));
+                        }
+                    }
+                }
+                BridgeEvent::ThreadStarted {
+                    host_id,
+                    client_message_id,
+                    result,
+                } => {
+                    if active_id.as_deref() != Some(host_id.as_str()) {
+                        continue;
+                    }
+                    self.composer.sending = false;
+                    match result {
+                        Ok(summary) => {
+                            self.composer.clear_after_send();
+                            self.creating_new_thread = false;
+                            let tid = summary.id.clone();
+                            self.active_thread_id = Some(tid.clone());
+                            self.bridge.open_thread(tid);
+                        }
+                        Err(err) => {
+                            let content = self.composer.build_content();
+                            self.composer.recovery = Some(PendingRecovery {
+                                client_message_id,
+                                content,
+                                reason: err.clone(),
+                            });
+                            self.pending_toasts
+                                .push((true, format!("Could not start conversation: {err}")));
+                        }
+                    }
+                }
+                BridgeEvent::SendFinished {
+                    host_id,
+                    thread_id,
+                    client_message_id,
+                    result,
+                } => {
+                    if active_id.as_deref() != Some(host_id.as_str()) {
+                        continue;
+                    }
+                    self.composer.sending = false;
+                    match result {
+                        Ok(()) => {
+                            self.composer.clear_after_send();
+                        }
+                        Err(err) => {
+                            if self.active_thread_id.as_deref() == Some(thread_id.as_str()) {
+                                let content = self.composer.build_content();
+                                self.composer.recovery = Some(PendingRecovery {
+                                    client_message_id,
+                                    content,
+                                    reason: err.clone(),
+                                });
+                            }
+                            self.pending_toasts
+                                .push((true, format!("Send failed: {err}")));
+                        }
+                    }
+                }
+                BridgeEvent::AgentOptionsLoaded {
+                    agent_id,
+                    cwd,
+                    result,
+                } => {
+                    if self.new_thread.agent_id == agent_id {
+                        match result {
+                            Ok(res) => {
+                                self.new_thread.options = res.options;
+                                self.new_thread.commands = res.commands;
+                                self.new_thread.needs_session = res.needs_session;
+                                self.new_thread.options_loaded_for =
+                                    Some((agent_id, cwd.unwrap_or_default()));
+                            }
+                            Err(err) => {
+                                self.pending_toasts
+                                    .push((true, format!("Could not load agent options: {err}")));
+                            }
+                        }
+                    }
+                }
+                BridgeEvent::AgentOptionsInvalidated { agent_id } => {
+                    if self.creating_new_thread && self.new_thread.agent_id == agent_id {
+                        self.request_new_thread_options(false);
+                    }
+                }
+                BridgeEvent::SearchResults { query, result } => {
+                    if self.search_query.trim() == query {
+                        match result {
+                            Ok(hits) => self.search_hits = Some(hits),
+                            Err(err) => self
+                                .pending_toasts
+                                .push((true, format!("Search failed: {err}"))),
+                        }
+                    }
+                }
+                BridgeEvent::FileMentions { query, paths } => {
+                    if self.composer.active_at_query.as_deref() == Some(query.as_str()) {
+                        self.composer.file_suggestions = paths;
+                    }
+                }
+                BridgeEvent::AgentMentions { targets } => {
+                    self.composer.agent_mentions = targets;
+                }
+                BridgeEvent::GitStatusLoaded { cwd, result } => {
+                    self.drawer.git_cwd = Some(cwd);
+                    self.drawer.git_status = Some(result);
+                }
+                BridgeEvent::GitDiffLoaded { path, result } => {
+                    if self.drawer.selected_diff_path.as_deref() == Some(path.as_str()) {
+                        self.drawer.git_diff = Some(result);
+                    }
+                }
+                BridgeEvent::FilePreviewLoaded { result } => {
+                    self.drawer.set_file_preview(result);
+                }
+                BridgeEvent::PdfSaved { path, result } => match result {
+                    Ok(saved) => self
+                        .pending_toasts
+                        .push((false, format!("Saved {path} to {}", saved.display()))),
+                    Err(err) => self
+                        .pending_toasts
+                        .push((true, format!("Could not save PDF: {err}"))),
+                },
+                BridgeEvent::RawLogLoaded { thread_id, result } => {
+                    self.drawer.raw_thread_id = Some(thread_id);
+                    self.drawer.raw_entries = Some(result);
+                }
+                BridgeEvent::RemoteStatusLoaded { result } => {
+                    self.settings_state.remote_status = Some(result);
+                }
+                BridgeEvent::HostDirLoaded { result } => {
+                    self.settings_state.host_dir = Some(result);
+                }
+                BridgeEvent::PairFinished { result } => {
+                    self.pair_form.busy = false;
+                    match result {
+                        Ok(ok) => {
+                            let id = format!("host-{}", now_ms());
+                            let name = ok.hostname.clone().unwrap_or_else(|| ok.server_url.clone());
+                            let profile = HostProfile {
+                                id,
+                                name,
+                                url: ok.server_url,
+                                session: ok.session,
+                                device_name: ok.device_name,
+                                manage_host: false,
+                                last_connected_at: Some(now_ms()),
+                            };
+                            self.config_store.upsert_host(profile);
+                            self.pair_form.reset_on_success();
+                            self.pending_close_hosts_dialog = true;
+                            self.pending_toasts
+                                .push((false, t!("hosts-paired-toast").to_string()));
+                            self.connect_active_host();
+                        }
+                        Err(err) => {
+                            self.pair_form.error = Some(err);
+                        }
+                    }
+                }
+                BridgeEvent::ActionNotice {
+                    tone_danger,
+                    message,
+                } => {
+                    self.pending_toasts.push((tone_danger, message));
+                }
+                BridgeEvent::Alert { alert } => {
+                    if self.config_store.config.notifications_enabled {
+                        let (title, body) = match alert.kind {
+                            AlertKind::NeedsInput => (
+                                t!("notify-approval-title").to_string(),
+                                format!("{} ({})", alert.title, alert.agent_id),
+                            ),
+                            AlertKind::Completed => (
+                                t!("notify-completed-title").to_string(),
+                                format!("{} ({})", alert.title, alert.agent_id),
+                            ),
+                            AlertKind::Failed => (
+                                t!("notify-failed-title").to_string(),
+                                format!("{} ({})", alert.title, alert.agent_id),
+                            ),
+                        };
+                        if let Some(notifs) = &self.notifications {
+                            let _ =
+                                notifs.send(&alert.thread_id, Notification::new(title).body(body));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn ensure_new_thread_defaults(&mut self) {
+        if self.new_thread.agent_id.is_empty() {
+            if let Some(agent) = self
+                .agents
+                .iter()
+                .find(|a| a.installed)
+                .or_else(|| self.agents.first())
+            {
+                self.new_thread.agent_id = agent.id.clone();
+            }
+        }
+        if self.new_thread.cwd.is_empty() {
+            if let Some(sel) = &self.selected_project {
+                self.new_thread.cwd = sel.clone();
+            } else if let Some(proj) = self.projects.iter().find(|p| !p.hidden && p.exists) {
+                self.new_thread.cwd = proj.path.clone();
+            }
+        }
+    }
+
+    fn request_new_thread_options(&mut self, prepare: bool) {
+        if self.new_thread.agent_id.is_empty() {
+            return;
+        }
+        let cwd = (!self.new_thread.cwd.is_empty()).then(|| self.new_thread.cwd.clone());
+        let selected = (!self.new_thread.selected_options.is_empty())
+            .then(|| self.new_thread.selected_options.clone());
+        self.bridge
+            .load_agent_options(self.new_thread.agent_id.clone(), cwd, selected, prepare);
+    }
+
+    fn current_cwd(&self) -> Option<String> {
+        if self.creating_new_thread {
+            (!self.new_thread.cwd.is_empty()).then(|| self.new_thread.cwd.clone())
+        } else {
+            self.active_thread_id
+                .as_deref()
+                .and_then(|id| self.timelines.get(id))
+                .and_then(|tl| tl.thread.cwd.clone())
+                .or_else(|| {
+                    self.active_thread_id
+                        .as_deref()
+                        .and_then(|id| self.threads.iter().find(|t| t.id == id))
+                        .and_then(|t| t.cwd.clone())
+                })
+        }
+    }
+
+    fn open_drawer_tab(&mut self, tab: DrawerTab) {
+        self.drawer.open_tab(tab);
+        match tab {
+            DrawerTab::Git => {
+                if let Some(cwd) = self.current_cwd() {
+                    self.drawer.git_status = None;
+                    self.drawer.git_diff = None;
+                    self.drawer.selected_diff_path = None;
+                    self.bridge.load_git_status(cwd);
+                }
+            }
+            DrawerTab::File => {}
+            DrawerTab::Raw => {
+                if let Some(tid) = self.active_thread_id.clone() {
+                    self.drawer.raw_entries = None;
+                    self.bridge.load_raw_log(tid);
+                }
+            }
+        }
+    }
+
+    fn apply_appearance(ui: &mut Ui<'_>, pref: AppearancePref) {
+        let appearance = match pref {
+            AppearancePref::System => Appearance::System,
+            AppearancePref::Light => Appearance::Light,
+            AppearancePref::Dark => Appearance::Dark,
+        };
+        ui.set_appearance(appearance);
+    }
+
+    fn show_header(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        let active_summary = self.active_thread_id.as_deref().and_then(|id| {
+            self.timelines
+                .get(id)
+                .map(|tl| tl.thread.clone())
+                .or_else(|| self.threads.iter().find(|t| t.id == id).cloned())
+        });
+
+        ui.row()
+            .w_fill()
+            .px(16)
+            .py(10)
+            .gap(8)
+            .items_center()
+            .bg(theme.surface)
+            .children(|ui| {
+                if self.creating_new_thread {
+                    ui.icon(IconName::Plus).size(15);
+                    ui.text(t!("header-new-conversation")).font_semibold();
+                    ui.spacer();
+                } else if let Some(thread) = active_summary {
+                    let is_renaming =
+                        self.renaming_thread_id.as_deref() == Some(thread.id.as_str());
+                    if is_renaming {
+                        let res = ui
+                            .text_input(&mut self.rename_draft)
+                            .small()
+                            .w(280)
+                            .autofocus();
+                        if res.submitted()
+                            || ui.button(t!("action-save")).small().primary().clicked()
+                        {
+                            let title = self.rename_draft.trim().to_owned();
+                            self.bridge
+                                .update_thread(thread.id.clone(), Some(title), None, None);
+                            self.renaming_thread_id = None;
+                        }
+                        if ui.button(t!("action-cancel")).small().ghost().clicked() {
+                            self.renaming_thread_id = None;
+                        }
+                        ui.spacer();
+                    } else {
+                        ui.column().w_fill().gap(2).children(|ui| {
+                            ui.row().gap(6).items_center().children(|ui| {
+                                if thread.title.trim().is_empty() {
+                                    ui.text(t!("sidebar-untitled")).font_semibold().truncate();
+                                } else {
+                                    ui.text(&thread.title).font_semibold().truncate();
+                                }
+                                if thread.live {
+                                    ui.badge(t!("status-live")).success();
+                                }
+                                if thread.status != ThreadStatus::Idle {
+                                    let b = ui.badge(status_label(thread.status));
+                                    match thread.status {
+                                        ThreadStatus::AwaitingInput => {
+                                            b.warning();
+                                        }
+                                        ThreadStatus::Error => {
+                                            b.danger();
+                                        }
+                                        _ => {
+                                            b.primary();
+                                        }
+                                    }
+                                }
+                            });
+
+                            ui.row().gap(6).items_center().children(|ui| {
+                                ui.text(&thread.agent_id).text_sm().muted();
+                                if let Some(model) = &thread.model {
+                                    ui.text("·").text_sm().muted();
+                                    ui.text(model).text_sm().muted().mono();
+                                }
+                                if let Some(cwd) = &thread.cwd {
+                                    ui.text("·").text_sm().muted();
+                                    ui.text(short_path(cwd)).text_sm().muted();
+                                }
+                            });
+                        });
+
+                        if ui
+                            .button(t!("header-rename"))
+                            .icon(IconName::Edit)
+                            .icon_only()
+                            .tooltip(t!("header-rename-tooltip"))
+                            .small()
+                            .ghost()
+                            .clicked()
+                        {
+                            self.renaming_thread_id = Some(thread.id.clone());
+                            self.rename_draft = thread.title.clone();
+                        }
+
+                        let pin_label = if thread.pinned {
+                            t!("header-unpin").to_string()
+                        } else {
+                            t!("header-pin").to_string()
+                        };
+                        if ui
+                            .button(&pin_label)
+                            .icon(if thread.pinned {
+                                IconName::PinOff
+                            } else {
+                                IconName::Pin
+                            })
+                            .icon_only()
+                            .tooltip(&pin_label)
+                            .small()
+                            .ghost()
+                            .clicked()
+                        {
+                            self.bridge.update_thread(
+                                thread.id.clone(),
+                                None,
+                                None,
+                                Some(!thread.pinned),
+                            );
+                        }
+
+                        let archive_label = if thread.archived {
+                            t!("header-restore").to_string()
+                        } else {
+                            t!("header-archive").to_string()
+                        };
+                        if ui
+                            .button(&archive_label)
+                            .icon(IconName::Archive)
+                            .icon_only()
+                            .tooltip(&archive_label)
+                            .small()
+                            .ghost()
+                            .clicked()
+                        {
+                            self.bridge.update_thread(
+                                thread.id.clone(),
+                                None,
+                                Some(!thread.archived),
+                                None,
+                            );
+                        }
+
+                        if thread.live
+                            && ui
+                                .button(t!("header-release"))
+                                .icon(IconName::Power)
+                                .small()
+                                .ghost()
+                                .clicked()
+                        {
+                            self.bridge.detach_thread(thread.id.clone(), false);
+                        }
+
+                        if let Some(fail_id) = thread.unseen_failure_id.clone() {
+                            if ui
+                                .button(t!("header-clear-error"))
+                                .small()
+                                .outline()
+                                .clicked()
+                            {
+                                self.bridge.acknowledge_failure(thread.id.clone(), fail_id);
+                            }
+                        }
+                    }
+
+                    // Progressive-disclosure drawer triggers
+                    if thread.cwd.is_some()
+                        && ui
+                            .button(t!("header-git"))
+                            .icon(IconName::GitBranch)
+                            .small()
+                            .ghost()
+                            .clicked()
+                    {
+                        self.open_drawer_tab(DrawerTab::Git);
+                    }
+                    if thread.cwd.is_some()
+                        && ui
+                            .button(t!("header-files"))
+                            .icon(IconName::FileCode)
+                            .small()
+                            .ghost()
+                            .clicked()
+                    {
+                        self.open_drawer_tab(DrawerTab::File);
+                    }
+                    if ui
+                        .button(t!("header-raw"))
+                        .icon(IconName::Terminal)
+                        .small()
+                        .ghost()
+                        .clicked()
+                    {
+                        self.open_drawer_tab(DrawerTab::Raw);
+                    }
+                } else {
+                    ui.text(t!("app-title")).font_semibold();
+                    ui.spacer();
+                    if ui
+                        .button(t!("header-manage-hosts"))
+                        .icon(IconName::Server)
+                        .small()
+                        .outline()
+                        .clicked()
+                    {
+                        ui.open_dialog(HOSTS_DIALOG_KEY);
+                    }
+                }
+            });
+    }
+
+    fn show_center_pane(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        ui.column().fill().bg(theme.background).children(|ui| {
+            self.show_header(ui);
+            ui.separator();
+
+            // Connection banner if not connected
+            match &self.connection {
+                ConnectionState::Reconnecting { attempt, reason } => {
+                    ui.row().w_fill().px(16).pt(10).children(|ui| {
+                        ui.alert(t!(
+                            "banner-reconnecting",
+                            attempt = *attempt,
+                            reason = reason.as_str(),
+                        ))
+                        .warning();
+                    });
+                }
+                ConnectionState::Unauthorized { message } => {
+                    ui.row()
+                        .w_fill()
+                        .px(16)
+                        .pt(10)
+                        .gap(8)
+                        .items_center()
+                        .children(|ui| {
+                            ui.alert(t!("banner-auth-required", message = message.as_str()))
+                                .danger();
+                            if ui.button(t!("banner-repair")).small().primary().clicked() {
+                                ui.open_dialog(HOSTS_DIALOG_KEY);
+                            }
+                        });
+                }
+                _ => {}
+            }
+
+            // Index error notice (Verre product rule #9: no silent failure)
+            if let Some(err) = self
+                .app_info
+                .as_ref()
+                .and_then(|i| i.index_error.as_deref())
+            {
+                ui.row().w_fill().px(16).pt(8).children(|ui| {
+                    ui.alert(t!("banner-index-memory", error = err)).warning();
+                });
+            }
+
+            // Empty / Welcome state when no host configured
+            if self.config_store.active_host().is_none() {
+                ui.column()
+                    .fill()
+                    .items_center()
+                    .justify_center()
+                    .p(32)
+                    .children(|ui| {
+                        ui.empty(t!("welcome-title"))
+                            .icon(IconName::Server)
+                            .description(t!("welcome-desc"))
+                            .children(|ui| {
+                                if ui
+                                    .button(t!("welcome-cta"))
+                                    .icon(IconName::Plug)
+                                    .primary()
+                                    .clicked()
+                                {
+                                    ui.open_dialog(HOSTS_DIALOG_KEY);
+                                }
+                            });
+                    });
+                return;
+            }
+
+            // New thread setup screen
+            if self.creating_new_thread {
+                self.show_new_thread_body(ui);
+                return;
+            }
+
+            // Open thread timeline + composer
+            if let Some(tid) = self.active_thread_id.clone() {
+                if let Some(timeline) = self.timelines.get(&tid).cloned() {
+                    if let Some(tl_action) = show_timeline(ui, &timeline, &mut self.question_drafts)
+                    {
+                        match tl_action {
+                            TimelineAction::LoadOlder => {
+                                self.bridge.load_older_items(tid.clone());
+                            }
+                            TimelineAction::Respond {
+                                request_id,
+                                resolution,
+                            } => {
+                                self.bridge
+                                    .respond_request(tid.clone(), request_id, resolution);
+                            }
+                            TimelineAction::OpenChildThread(child_id) => {
+                                self.bridge.open_thread(child_id);
+                            }
+                            TimelineAction::PreviewFile(path) => {
+                                self.drawer.open_tab(DrawerTab::File);
+                                self.drawer.file_query = path.clone();
+                                if let Some(cwd) = timeline.thread.cwd.clone() {
+                                    self.drawer.file_preview = None;
+                                    self.bridge.read_workspace_file(cwd, path);
+                                }
+                            }
+                        }
+                    }
+
+                    ui.separator();
+
+                    let agent = self
+                        .agents
+                        .iter()
+                        .find(|a| a.id == timeline.thread.agent_id);
+                    let connected = matches!(self.connection, ConnectionState::Connected { .. });
+                    let comp_action = show_composer(
+                        ui,
+                        ComposerView {
+                            state: &mut self.composer,
+                            agent,
+                            status: Some(timeline.thread.status),
+                            resumable: timeline.thread.resumable,
+                            connected,
+                            options: &timeline.options,
+                            selected_overrides: None,
+                            needs_session_for_options: false,
+                            commands: &timeline.commands,
+                            queue: &timeline.queue,
+                            has_cwd: timeline.thread.cwd.is_some(),
+                        },
+                    );
+                    if let Some(act) = comp_action {
+                        self.handle_existing_thread_composer_action(&tid, &timeline, act);
+                    }
+                } else {
+                    ui.column()
+                        .fill()
+                        .items_center()
+                        .justify_center()
+                        .gap(10)
+                        .children(|ui| {
+                            ui.spinner().size(22);
+                            ui.text(t!("loading-conversation")).muted();
+                        });
+                }
+            } else {
+                ui.column()
+                    .fill()
+                    .items_center()
+                    .justify_center()
+                    .p(32)
+                    .children(|ui| {
+                        ui.empty(t!("empty-select-title"))
+                            .icon(IconName::MessageSquare)
+                            .description(t!("empty-select-desc"))
+                            .children(|ui| {
+                                let connected =
+                                    matches!(self.connection, ConnectionState::Connected { .. });
+                                if ui
+                                    .button(t!("sidebar-new-chat"))
+                                    .icon(IconName::Plus)
+                                    .primary()
+                                    .disabled(!connected)
+                                    .clicked()
+                                {
+                                    self.start_new_thread_flow();
+                                }
+                            });
+                    });
+            }
+        });
+    }
+
+    fn show_new_thread_body(&mut self, ui: &mut Ui<'_>) {
+        self.ensure_new_thread_defaults();
+        let installed_agents: Vec<AgentInfo> = self
+            .agents
+            .iter()
+            .filter(|a| a.installed)
+            .cloned()
+            .collect();
+        let all_agents: Vec<AgentInfo> = if installed_agents.is_empty() {
+            self.agents.clone()
+        } else {
+            installed_agents
+        };
+        let visible_projects: Vec<Project> = self
+            .projects
+            .iter()
+            .filter(|p| !p.hidden)
+            .cloned()
+            .collect();
+
+        ui.scroll().fill().p(24).children(|ui| {
+            ui.column().w_fill().max_w(680).gap(16).children(|ui| {
+                ui.heading(t!("new-thread-heading"));
+                ui.text(t!("new-thread-desc")).text_sm().muted().w_fill();
+
+                // Agent selector
+                ui.column().w_fill().gap(6).children(|ui| {
+                    ui.text(t!("new-thread-agent")).text_sm().font_medium();
+                    let agent_opts: Vec<(String, String)> = all_agents
+                        .iter()
+                        .map(|a| {
+                            let label = match &a.version {
+                                Some(v) => format!("{} ({v})", a.name),
+                                None => a.name.clone(),
+                            };
+                            (a.id.clone(), label)
+                        })
+                        .collect();
+                    if !agent_opts.is_empty()
+                        && ui
+                            .select(&mut self.new_thread.agent_id, &agent_opts)
+                            .w_fill()
+                            .changed()
+                    {
+                        self.new_thread.selected_options.clear();
+                        self.new_thread.options.clear();
+                        self.new_thread.commands.clear();
+                        self.request_new_thread_options(false);
+                    }
+                });
+
+                // Workspace selector
+                ui.column().w_fill().gap(6).children(|ui| {
+                    ui.text(t!("new-thread-workspace")).text_sm().font_medium();
+                    let mut proj_opts: Vec<(String, String)> = visible_projects
+                        .iter()
+                        .map(|p| (p.path.clone(), format!("{} — {}", p.name, p.path)))
+                        .collect();
+                    if proj_opts.is_empty() {
+                        proj_opts.push((String::new(), t!("new-thread-no-projects").to_string()));
+                    }
+                    if ui
+                        .select(&mut self.new_thread.cwd, &proj_opts)
+                        .w_fill()
+                        .changed()
+                    {
+                        self.request_new_thread_options(false);
+                    }
+                });
+
+                // Show active agent rate limits if reported
+                if let Some(agent) = self
+                    .agents
+                    .iter()
+                    .find(|a| a.id == self.new_thread.agent_id)
+                {
+                    if !agent.rate_limits.is_empty() {
+                        ui.flow().w_fill().gap(6).children(|ui| {
+                            for rl in &agent.rate_limits {
+                                let pct = rl.used_percent.round() as i64;
+                                ui.badge(t!(
+                                    "new-thread-rate-limit",
+                                    label = rl.label.as_str(),
+                                    percent = pct,
+                                ));
+                            }
+                        });
+                    }
+                }
+            });
+        });
+
+        ui.separator();
+
+        let agent = self
+            .agents
+            .iter()
+            .find(|a| a.id == self.new_thread.agent_id);
+        let connected = matches!(self.connection, ConnectionState::Connected { .. });
+        let can_start =
+            connected && !self.new_thread.agent_id.is_empty() && !self.new_thread.cwd.is_empty();
+
+        let comp_action = show_composer(
+            ui,
+            ComposerView {
+                state: &mut self.composer,
+                agent,
+                status: None,
+                resumable: true,
+                connected: can_start,
+                options: &self.new_thread.options,
+                selected_overrides: Some(&self.new_thread.selected_options),
+                needs_session_for_options: self.new_thread.needs_session,
+                commands: &self.new_thread.commands,
+                queue: &[],
+                has_cwd: !self.new_thread.cwd.is_empty(),
+            },
+        );
+        if let Some(act) = comp_action {
+            match act {
+                ComposerAction::Send => {
+                    let content = self.composer.build_content();
+                    self.composer.sending = true;
+                    self.bridge.start_thread(
+                        self.new_thread.agent_id.clone(),
+                        self.new_thread.cwd.clone(),
+                        content,
+                        self.new_thread.selected_options.clone(),
+                        None,
+                        false,
+                    );
+                }
+                ComposerAction::RecoverSend => {
+                    if let Some(rec) = self.composer.recovery.clone() {
+                        self.composer.sending = true;
+                        self.bridge.start_thread(
+                            self.new_thread.agent_id.clone(),
+                            self.new_thread.cwd.clone(),
+                            rec.content,
+                            self.new_thread.selected_options.clone(),
+                            Some(rec.client_message_id),
+                            true,
+                        );
+                    }
+                }
+                ComposerAction::SendAnyway => {
+                    self.composer.recovery = None;
+                    let content = self.composer.build_content();
+                    self.composer.sending = true;
+                    self.bridge.start_thread(
+                        self.new_thread.agent_id.clone(),
+                        self.new_thread.cwd.clone(),
+                        content,
+                        self.new_thread.selected_options.clone(),
+                        None,
+                        false,
+                    );
+                }
+                ComposerAction::DismissRecovery => {
+                    self.composer.recovery = None;
+                }
+                ComposerAction::SetOption { option_id, value } => {
+                    self.new_thread.selected_options.insert(option_id, value);
+                    self.request_new_thread_options(false);
+                }
+                ComposerAction::PrepareNewOptions => {
+                    self.request_new_thread_options(true);
+                }
+                ComposerAction::QueryFiles(query) => {
+                    if !self.new_thread.cwd.is_empty() {
+                        self.bridge.find_files(self.new_thread.cwd.clone(), query);
+                    }
+                }
+                ComposerAction::Interrupt | ComposerAction::CancelQueued(_) => {}
+            }
+        }
+    }
+
+    fn handle_existing_thread_composer_action(
+        &mut self,
+        tid: &str,
+        timeline: &ThreadTimeline,
+        act: ComposerAction,
+    ) {
+        match act {
+            ComposerAction::Send => {
+                let content = self.composer.build_content();
+                self.composer.sending = true;
+                self.bridge
+                    .send_message(tid.to_owned(), content, None, false);
+            }
+            ComposerAction::Interrupt => {
+                self.bridge.interrupt_thread(tid.to_owned());
+            }
+            ComposerAction::CancelQueued(qid) => {
+                self.bridge.cancel_queued(tid.to_owned(), qid);
+            }
+            ComposerAction::RecoverSend => {
+                if let Some(rec) = self.composer.recovery.clone() {
+                    self.composer.sending = true;
+                    self.bridge.send_message(
+                        tid.to_owned(),
+                        rec.content,
+                        Some(rec.client_message_id),
+                        true,
+                    );
+                }
+            }
+            ComposerAction::SendAnyway => {
+                self.composer.recovery = None;
+                let content = self.composer.build_content();
+                self.composer.sending = true;
+                self.bridge
+                    .send_message(tid.to_owned(), content, None, false);
+            }
+            ComposerAction::DismissRecovery => {
+                self.composer.recovery = None;
+            }
+            ComposerAction::SetOption { option_id, value } => {
+                self.bridge
+                    .set_thread_option(tid.to_owned(), option_id, value);
+            }
+            ComposerAction::QueryFiles(query) => {
+                if let Some(cwd) = timeline.thread.cwd.clone() {
+                    self.bridge.find_files(cwd, query);
+                }
+            }
+            ComposerAction::PrepareNewOptions => {}
+        }
+    }
+
+    fn start_new_thread_flow(&mut self) {
+        self.creating_new_thread = true;
+        self.active_thread_id = None;
+        self.composer.recovery = None;
+        self.ensure_new_thread_defaults();
+        self.request_new_thread_options(false);
+    }
+
+    fn handle_drawer_action(&mut self, action: DrawerAction) {
+        let cwd = self.current_cwd();
+        let tid = self.active_thread_id.clone();
+        match action {
+            DrawerAction::Close => {
+                self.drawer.open = false;
+            }
+            DrawerAction::SwitchTab(tab) => {
+                self.open_drawer_tab(tab);
+            }
+            DrawerAction::RefreshGit => {
+                if let Some(cwd) = cwd {
+                    self.drawer.git_status = None;
+                    self.bridge.load_git_status(cwd);
+                }
+            }
+            DrawerAction::SelectDiffFile(path) => {
+                self.drawer.selected_diff_path = Some(path.clone());
+                self.drawer.git_diff = None;
+                if let Some(cwd) = cwd {
+                    self.bridge.load_git_diff(cwd, path);
+                }
+            }
+            DrawerAction::ReadFile(path) => {
+                self.drawer.open_tab(DrawerTab::File);
+                self.drawer.file_query = path.clone();
+                self.drawer.file_preview = None;
+                if let Some(cwd) = cwd {
+                    self.bridge.read_workspace_file(cwd, path);
+                }
+            }
+            DrawerAction::SavePdf(path) => {
+                if let Some(cwd) = cwd {
+                    let filename = short_path(&path);
+                    let save_dir = dirs::download_dir()
+                        .or_else(dirs::home_dir)
+                        .unwrap_or_else(std::env::temp_dir);
+                    let save_to = save_dir.join(filename);
+                    self.bridge.download_pdf(cwd, path, save_to);
+                }
+            }
+            DrawerAction::RefreshRaw => {
+                if let Some(tid) = tid {
+                    self.drawer.raw_entries = None;
+                    self.bridge.load_raw_log(tid);
+                }
+            }
+        }
+    }
+}
+
+impl App for VerreRemoteApp {
+    fn update(&mut self, app: &mut AppControl<'_>) {
+        self.bridge.set_waker(app.waker());
+        if !self.initial_connect_done {
+            self.initial_connect_done = true;
+            if self.config_store.active_host().is_some() {
+                self.connect_active_host();
+            }
+        }
+
+        // Single-instance activation handling (e.g. second launch with a #pair= URL)
+        if let Some(instance) = &self.single_instance {
+            instance.wake_with(app.waker());
+            for act in instance.activations() {
+                if let Some(link) = act
+                    .args()
+                    .iter()
+                    .skip(1)
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .find(|a| a.starts_with("http://") || a.starts_with("https://"))
+                {
+                    self.pair_form.prefill_input(&link);
+                    self.pending_open_hosts_dialog = true;
+                }
+                if !app.windows().contains(&Window::MAIN) {
+                    app.open_window(Window::MAIN, main_window_options());
+                } else {
+                    app.show_window(Window::MAIN);
+                    app.focus_window_with_token(Window::MAIN, act.activation_token());
+                }
+            }
+        }
+
+        // Optional system tray setup when close_to_tray is enabled
+        if self.config_store.config.close_to_tray && !self.tray_tried {
+            self.tray_tried = true;
+            if let Ok(tray) = Tray::new("io.verre.remote", &tray_icon_bitmap()) {
+                tray.wake_with(app.waker());
+                tray.set_tooltip("Verre Remote");
+                tray.set_menu(
+                    &TrayMenu::new()
+                        .item(TrayItem::new("open", t!("tray-open").to_string()))
+                        .separator()
+                        .item(TrayItem::new("quit", t!("tray-quit").to_string())),
+                );
+                self.tray = Some(tray);
+            }
+        }
+
+        let tray_events: Vec<_> = self.tray.iter().flat_map(Tray::events).collect();
+        for ev in tray_events {
+            match ev {
+                TrayEvent::Clicked => {
+                    if !app.windows().contains(&Window::MAIN) {
+                        app.open_window(Window::MAIN, main_window_options());
+                    } else {
+                        app.show_window(Window::MAIN);
+                        app.focus_window(Window::MAIN);
+                    }
+                }
+                TrayEvent::Menu(id) if id == "open" => {
+                    if !app.windows().contains(&Window::MAIN) {
+                        app.open_window(Window::MAIN, main_window_options());
+                    } else {
+                        app.show_window(Window::MAIN);
+                        app.focus_window(Window::MAIN);
+                    }
+                }
+                TrayEvent::Menu(id) if id == "quit" => {
+                    self.bridge.disconnect();
+                    app.quit();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Notification click handling
+        if !self.notifications_tried {
+            self.notifications_tried = true;
+            if let Ok(n) = Notifications::new("Verre Remote", app.waker()) {
+                self.notifications = Some(n);
+            }
+        }
+        let clicked_threads: Vec<String> = self
+            .notifications
+            .iter()
+            .flat_map(Notifications::clicked)
+            .collect();
+        for thread_id in clicked_threads {
+            if !app.windows().contains(&Window::MAIN) {
+                app.open_window(Window::MAIN, main_window_options());
+            } else {
+                app.show_window(Window::MAIN);
+                app.focus_window(Window::MAIN);
+            }
+            self.bridge.open_thread(thread_id);
+        }
+
+        // Reopen on macOS Dock click
+        if app.reopened() {
+            if !app.windows().contains(&Window::MAIN) {
+                app.open_window(Window::MAIN, main_window_options());
+            } else {
+                app.show_window(Window::MAIN);
+                app.focus_window(Window::MAIN);
+            }
+        }
+
+        // Sync visibility -> app.presence on the remote host
+        let visible = app.is_window_visible(Window::MAIN) && !app.is_window_minimized(Window::MAIN);
+        self.window_minimized_or_hidden = !visible;
+        if visible != self.last_visible {
+            self.last_visible = visible;
+            self.bridge.set_visible(visible);
+        }
+
+        self.drain_bridge();
+
+        if app.windows().is_empty() && !self.config_store.config.close_to_tray {
+            self.bridge.disconnect();
+            app.quit();
+        }
+    }
+
+    fn close_requested(&mut self, _window: Window) -> bool {
+        if self.config_store.config.close_to_tray && self.tray.is_some() {
+            return true;
+        }
+        self.bridge.disconnect();
+        true
+    }
+
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.bridge.set_waker(ui.waker());
+        self.drain_bridge();
+
+        if !self.theme_initialized {
+            self.theme_initialized = true;
+            let motion = ui.theme().motion;
+            let mut light = light_theme();
+            light.motion = motion;
+            let mut dark = dark_theme();
+            dark.motion = motion;
+            ui.set_themes(light, dark);
+            Self::apply_appearance(ui, self.config_store.config.appearance);
+            if self.config_store.config.language != LanguagePref::System {
+                apply_language(ui, self.config_store.config.language);
+            }
+        }
+
+        // Global desktop shortcuts
+        if ui.shortcut_pressed(Shortcut::command('n'))
+            && matches!(self.connection, ConnectionState::Connected { .. })
+        {
+            self.start_new_thread_flow();
+        }
+        if ui.shortcut_pressed(Shortcut::command(',')) {
+            self.bridge.load_remote_status();
+            ui.open_dialog(SETTINGS_DIALOG_KEY);
+        }
+        if ui.shortcut_pressed(Shortcut::command('r'))
+            && matches!(self.connection, ConnectionState::Connected { .. })
+        {
+            self.bridge.refresh_all();
+        }
+
+        if std::mem::take(&mut self.pending_open_hosts_dialog) {
+            ui.open_dialog(HOSTS_DIALOG_KEY);
+        }
+        if std::mem::take(&mut self.pending_close_hosts_dialog) {
+            ui.close_dialog(HOSTS_DIALOG_KEY);
+        }
+
+        for (danger, msg) in std::mem::take(&mut self.pending_toasts) {
+            if danger {
+                ui.toast(msg).danger();
+            } else {
+                ui.toast(msg);
+            }
+        }
+
+        // Dynamic window title reflecting active host
+        if let Some(host) = self.config_store.active_host() {
+            ui.set_title(t!("app-title-host", host = host.name.as_str()));
+        } else {
+            ui.set_title(t!("app-title"));
+        }
+
+        // Main 2-column / 3-column resizable shell
+        let mut sidebar_width = self.config_store.config.sidebar_width;
+        let mut drawer_width = self.config_store.config.drawer_width;
+        let mut sidebar_action = None;
+        let mut drawer_action = None;
+
+        ui.resizable(&mut sidebar_width)
+            .min(220)
+            .max(420)
+            .min_rest(420)
+            .first(|ui| {
+                let active_host = self.config_store.active_host().cloned();
+                sidebar_action = show_sidebar(
+                    ui,
+                    SidebarView {
+                        hosts: &self.config_store.config.hosts,
+                        active_host: active_host.as_ref(),
+                        connection: &self.connection,
+                        projects: &self.projects,
+                        selected_project: self.selected_project.as_deref(),
+                        threads: &self.threads,
+                        active_thread_id: self.active_thread_id.as_deref(),
+                        search_query: &mut self.search_query,
+                        search_hits: self.search_hits.as_deref(),
+                        show_archived: self.show_archived,
+                    },
+                );
+            })
+            .second(|ui| {
+                if self.drawer.open {
+                    let cwd = self.current_cwd();
+                    let tid = self.active_thread_id.clone();
+                    ui.resizable(&mut drawer_width)
+                        .size_second()
+                        .min(300)
+                        .max(680)
+                        .min_rest(360)
+                        .first(|ui| {
+                            self.show_center_pane(ui);
+                        })
+                        .second(|ui| {
+                            drawer_action =
+                                show_drawer(ui, &mut self.drawer, cwd.as_deref(), tid.as_deref());
+                        });
+                } else {
+                    self.show_center_pane(ui);
+                }
+            });
+
+        self.config_store.config.sidebar_width = sidebar_width;
+        self.config_store.config.drawer_width = drawer_width;
+
+        if let Some(act) = sidebar_action {
+            match act {
+                SidebarAction::OpenHostsDialog => ui.open_dialog(HOSTS_DIALOG_KEY),
+                SidebarAction::OpenSettingsDialog => {
+                    self.bridge.load_remote_status();
+                    ui.open_dialog(SETTINGS_DIALOG_KEY);
+                }
+                SidebarAction::SwitchHost(id) => {
+                    self.config_store.config.active_host_id = Some(id);
+                    let _ = self.config_store.save();
+                    self.connect_active_host();
+                }
+                SidebarAction::Reconnect => {
+                    self.bridge.probe_connection(true);
+                }
+                SidebarAction::Refresh => {
+                    self.bridge.refresh_all();
+                }
+                SidebarAction::NewThread => {
+                    self.start_new_thread_flow();
+                }
+                SidebarAction::SelectProject(proj) => {
+                    self.selected_project = proj;
+                }
+                SidebarAction::SelectThread(tid) => {
+                    self.creating_new_thread = false;
+                    self.active_thread_id = Some(tid.clone());
+                    self.composer.recovery = None;
+                    self.bridge.open_thread(tid);
+                }
+                SidebarAction::SearchSubmit(q) => {
+                    self.bridge.search_threads(q);
+                }
+                SidebarAction::SearchClear => {
+                    self.search_query.clear();
+                    self.search_hits = None;
+                }
+                SidebarAction::ToggleShowArchived => {
+                    self.show_archived = !self.show_archived;
+                }
+            }
+        }
+
+        if let Some(act) = drawer_action {
+            self.handle_drawer_action(act);
+        }
+
+        // Modals
+        let hosts_snapshot = self.config_store.config.hosts.clone();
+        let active_id_snapshot = self.config_store.config.active_host_id.clone();
+        if let Some(act) = show_hosts_dialog(
+            ui,
+            &hosts_snapshot,
+            active_id_snapshot.as_deref(),
+            &mut self.pair_form,
+        ) {
+            match act {
+                HostsDialogAction::Connect(id) => {
+                    self.config_store.config.active_host_id = Some(id);
+                    let _ = self.config_store.save();
+                    ui.close_dialog(HOSTS_DIALOG_KEY);
+                    self.connect_active_host();
+                }
+                HostsDialogAction::Remove(id) => {
+                    let was_active =
+                        self.config_store.config.active_host_id.as_deref() == Some(id.as_str());
+                    self.config_store.remove_host(&id);
+                    if was_active {
+                        self.bridge.disconnect();
+                        self.connect_active_host();
+                    }
+                }
+                HostsDialogAction::Pair {
+                    address,
+                    code,
+                    device_name,
+                    proposed_session,
+                } => {
+                    self.bridge
+                        .pair_host(address, code, device_name, Some(proposed_session));
+                }
+            }
+        }
+
+        let active_host_snapshot = self.config_store.active_host().cloned();
+        let app_info_snapshot = self.app_info.clone();
+        let projects_snapshot = self.projects.clone();
+        if let Some(act) = show_settings_dialog(
+            ui,
+            &mut self.config_store.config,
+            active_host_snapshot.as_ref(),
+            app_info_snapshot.as_ref(),
+            &projects_snapshot,
+            &mut self.settings_state,
+        ) {
+            match act {
+                SettingsAction::AppearanceChanged(pref) => {
+                    Self::apply_appearance(ui, pref);
+                    let _ = self.config_store.save();
+                }
+                SettingsAction::LanguageChanged(pref) => {
+                    apply_language(ui, pref);
+                    if let Some(tray) = &self.tray {
+                        tray.set_menu(
+                            &TrayMenu::new()
+                                .item(TrayItem::new("open", t!("tray-open").to_string()))
+                                .separator()
+                                .item(TrayItem::new("quit", t!("tray-quit").to_string())),
+                        );
+                    }
+                    let _ = self.config_store.save();
+                }
+                SettingsAction::NotificationsToggled | SettingsAction::CloseToTrayToggled => {
+                    let _ = self.config_store.save();
+                }
+                SettingsAction::RefreshRemoteStatus => {
+                    self.bridge.load_remote_status();
+                }
+                SettingsAction::RevokeSelf(dev_id) => {
+                    self.bridge.revoke_device(dev_id);
+                    if let Some(host_id) = active_host_snapshot.map(|h| h.id) {
+                        self.config_store.remove_host(&host_id);
+                        self.bridge.disconnect();
+                        self.reset_remote_session_state();
+                        ui.close_dialog(SETTINGS_DIALOG_KEY);
+                    }
+                }
+                SettingsAction::BrowseHostDir(path) => {
+                    self.bridge.list_host_dir(path);
+                }
+                SettingsAction::AddProject(path) => {
+                    self.bridge.add_project(path);
+                }
+                SettingsAction::RemoveProject(path) => {
+                    self.bridge.remove_project(path);
+                }
+            }
+        }
+    }
+}
+
+pub fn main_window_options() -> Options {
+    let mut opts = Options::new(t!("app-title").to_string())
+        .size(1220, 800)
+        .min_size(840, 560)
+        .centered()
+        .app_id("io.verre.remote")
+        .themes(light_theme(), dark_theme());
+    if let Ok(icon) = Bitmap::from_png(include_bytes!("../../../packaging/icons/128x128.png")) {
+        opts = opts.icon(icon);
+    }
+    opts
+}
+
+fn tray_icon_bitmap() -> Bitmap {
+    // 24x24 crisp cobalt rounded-square monogram icon for the system tray.
+    const SIZE: usize = 24;
+    let mut rgba = vec![0u8; SIZE * SIZE * 4];
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let inside = (2..SIZE - 2).contains(&x) && (2..SIZE - 2).contains(&y);
+            if inside {
+                let idx = (y * SIZE + x) * 4;
+                // White "V" mark inside cobalt tile
+                let dx = (x as i32 - 12).abs();
+                let target_dx = ((17 - y as i32).max(0) * 6) / 11;
+                let is_v = (6..=17).contains(&y) && (dx - target_dx).abs() <= 1;
+                if is_v {
+                    rgba[idx] = 255;
+                    rgba[idx + 1] = 255;
+                    rgba[idx + 2] = 255;
+                    rgba[idx + 3] = 255;
+                } else {
+                    rgba[idx] = 37;
+                    rgba[idx + 1] = 99;
+                    rgba[idx + 2] = 235;
+                    rgba[idx + 3] = 255;
+                }
+            }
+        }
+    }
+    Bitmap::from_rgba(SIZE as u32, SIZE as u32, rgba).expect("valid 24x24 tray icon")
+}

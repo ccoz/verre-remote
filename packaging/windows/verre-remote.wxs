@@ -1,0 +1,53 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="Verre Remote"
+    Manufacturer="Verre"
+    Version="$(var.ProductVersion)"
+    UpgradeCode="8E4D2F4C-7C9E-4F27-9B61-1E56C4A3B7D9"
+    Scope="perUser">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Verre Remote is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="AppIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsDir" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Verre Remote" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AppShortcutDir" Name="Verre Remote" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="3B1F27A4-2A8D-4391-8F59-9D7D01E17B2A">
+        <File Id="VerreRemoteExe" Source="$(var.BinPath)" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Component Id="StartMenuShortcut" Directory="AppShortcutDir" Guid="6C4E81B1-0E72-4D95-A4E9-B6E91F0C3825">
+      <Shortcut
+        Id="VerreRemoteStartMenuShortcut"
+        Name="Verre Remote"
+        Description="Native CPUI remote client for Verre"
+        Target="[INSTALLFOLDER]verre-remote.exe"
+        WorkingDirectory="INSTALLFOLDER"
+        Icon="AppIcon.ico" />
+      <RemoveFolder Id="RemoveAppShortcutDir" On="uninstall" />
+      <RegistryValue
+        Root="HKCU"
+        Key="Software\Verre\VerreRemote"
+        Name="installed"
+        Type="integer"
+        Value="1"
+        KeyPath="yes" />
+    </Component>
+
+    <Feature Id="MainFeature" Title="Verre Remote" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+  </Package>
+</Wix>

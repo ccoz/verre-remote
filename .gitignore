@@ -1,5 +1,6 @@
 /target
 /dist
 /Cargo.lock
+/crates/verre-proto/bindings
 *.swp
 .DS_Store

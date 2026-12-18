@@ -4,18 +4,22 @@ use cpui::{t, IconName, Ui};
 use verre_client::ThreadTimeline;
 use verre_proto::{
     ContentBlock, InteractionRequest, Item, ItemKind, NoticeLevel, PermissionOptionKind,
-    PlanStatus, RequestBody, RequestResolution, StopReason, ToolCall, ToolContent, ToolStatus,
+    PlanStatus, RequestBody, RequestResolution, StopReason, ToolCall, ToolContent, ToolKind,
+    ToolStatus,
 };
 
 use crate::{
     markdown::{render_markdown, render_unified_diff},
     theme::semantics,
+    ui::format_duration,
 };
 
 #[derive(Default)]
 pub struct QuestionDrafts {
     pub selections: HashMap<String, BTreeMap<String, HashSet<String>>>,
     pub free_text: HashMap<String, BTreeMap<String, String>>,
+    /// Tracks which grouped step-blocks are currently expanded (`first_item_id`).
+    pub expanded_step_groups: HashSet<String>,
 }
 
 pub enum TimelineAction {
@@ -26,6 +30,60 @@ pub enum TimelineAction {
     },
     OpenChildThread(String),
     PreviewFile(String),
+    OpenRawLog,
+}
+
+enum TimelineBlock<'a> {
+    Single(&'a Item),
+    /// Consecutive Reasoning + ToolCall items folded into one calm Verre progress row
+    /// (e.g. `已执行 2 步 · 运行 1 条命令 >`), expandable on click.
+    StepGroup(Vec<&'a Item>),
+    /// AgentMessage paired with its immediately following TurnEnd metadata so the compact
+    /// `[Copy] [Raw] 15s` footer sits directly beneath the answer, matching Verre desktop.
+    AgentTurn {
+        message: &'a Item,
+        turn_end: Option<&'a Item>,
+    },
+}
+
+fn group_items(items: &[Item]) -> Vec<TimelineBlock<'_>> {
+    let mut blocks = Vec::new();
+    let mut i = 0;
+    while i < items.len() {
+        match &items[i].kind {
+            ItemKind::Reasoning { .. } | ItemKind::ToolCall(_) => {
+                let mut group = Vec::new();
+                while i < items.len()
+                    && matches!(
+                        items[i].kind,
+                        ItemKind::Reasoning { .. } | ItemKind::ToolCall(_)
+                    )
+                {
+                    group.push(&items[i]);
+                    i += 1;
+                }
+                blocks.push(TimelineBlock::StepGroup(group));
+            }
+            ItemKind::AgentMessage { .. } => {
+                let message = &items[i];
+                let turn_end = if i + 1 < items.len()
+                    && matches!(items[i + 1].kind, ItemKind::TurnEnd { .. })
+                {
+                    i += 2;
+                    Some(&items[i - 1])
+                } else {
+                    i += 1;
+                    None
+                };
+                blocks.push(TimelineBlock::AgentTurn { message, turn_end });
+            }
+            _ => {
+                blocks.push(TimelineBlock::Single(&items[i]));
+                i += 1;
+            }
+        }
+    }
+    blocks
 }
 
 pub fn show_timeline(
@@ -34,51 +92,271 @@ pub fn show_timeline(
     drafts: &mut QuestionDrafts,
 ) -> Option<TimelineAction> {
     let mut action = None;
+    let blocks = group_items(&timeline.items);
 
     ui.scroll()
         .fill()
         .stick_to_end()
-        .px(20)
-        .py(16)
+        .px(24)
+        .py(20)
         .children(|ui| {
-            ui.column().w_fill().gap(12).children(|ui| {
-                if timeline.has_more {
-                    ui.row().w_fill().children(|ui| {
-                        ui.spacer();
-                        if ui
-                            .button(t!("timeline-load-earlier"))
-                            .icon(IconName::History)
-                            .outline()
-                            .small()
-                            .clicked()
-                        {
-                            action = Some(TimelineAction::LoadOlder);
-                        }
-                        ui.spacer();
-                    });
-                }
+            // Centered reading column (max 760px, matching Verre's --chat-content-max-width)
+            ui.column().w_fill().items_center().children(|ui| {
+                ui.column().w_fill().max_w(760).gap(16).children(|ui| {
+                    if timeline.has_more {
+                        ui.row().w_fill().children(|ui| {
+                            ui.spacer();
+                            if ui
+                                .button(t!("timeline-load-earlier"))
+                                .icon(IconName::History)
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                action = Some(TimelineAction::LoadOlder);
+                            }
+                            ui.spacer();
+                        });
+                    }
 
-                if timeline.items.is_empty() {
-                    ui.empty(t!("timeline-empty-title"))
-                        .icon(IconName::MessageSquare)
-                        .description(t!("timeline-empty-desc"))
-                        .children(|_| {});
-                }
+                    if timeline.items.is_empty() {
+                        ui.empty(t!("timeline-empty-title"))
+                            .icon(IconName::MessageSquare)
+                            .description(t!("timeline-empty-desc"))
+                            .children(|_| {});
+                    }
 
-                for item in &timeline.items {
-                    ui.key(&item.id, |ui| {
-                        if let Some(a) = render_item(ui, item, drafts) {
-                            action = Some(a);
+                    for block in blocks {
+                        match block {
+                            TimelineBlock::StepGroup(steps) => {
+                                let group_key = steps[0].id.clone();
+                                ui.key(("steps", &group_key), |ui| {
+                                    if let Some(a) =
+                                        render_step_group(ui, &group_key, &steps, drafts)
+                                    {
+                                        action = Some(a);
+                                    }
+                                });
+                            }
+                            TimelineBlock::AgentTurn { message, turn_end } => {
+                                ui.key(&message.id, |ui| {
+                                    if let Some(a) = render_agent_turn(ui, message, turn_end) {
+                                        action = Some(a);
+                                    }
+                                });
+                            }
+                            TimelineBlock::Single(item) => {
+                                ui.key(&item.id, |ui| {
+                                    if let Some(a) = render_single_item(ui, item, drafts) {
+                                        action = Some(a);
+                                    }
+                                });
+                            }
                         }
-                    });
-                }
+                    }
+                });
             });
         });
 
     action
 }
 
-fn render_item(
+fn render_step_group(
+    ui: &mut Ui<'_>,
+    group_key: &str,
+    steps: &[&Item],
+    drafts: &mut QuestionDrafts,
+) -> Option<TimelineAction> {
+    let mut action = None;
+    let theme = ui.theme();
+    let expanded = drafts.expanded_step_groups.contains(group_key);
+
+    let mut cmd_count = 0usize;
+    let mut any_running = false;
+    for item in steps {
+        match &item.kind {
+            ItemKind::Reasoning { streaming, .. } => {
+                if *streaming {
+                    any_running = true;
+                }
+            }
+            ItemKind::ToolCall(call) => {
+                if matches!(call.kind, ToolKind::Execute) {
+                    cmd_count += 1;
+                }
+                if matches!(call.status, ToolStatus::Pending | ToolStatus::InProgress) {
+                    any_running = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let summary_text = if any_running {
+        t!("timeline-steps-running", steps = steps.len()).to_string()
+    } else if cmd_count > 0 {
+        t!(
+            "timeline-steps-with-cmds",
+            steps = steps.len(),
+            cmds = cmd_count,
+        )
+        .to_string()
+    } else {
+        t!("timeline-steps-summary", steps = steps.len()).to_string()
+    };
+
+    ui.column().w_fill().gap(6).children(|ui| {
+        let (_, row_resp) = ui
+            .row()
+            .w_fill()
+            .py(6)
+            .px(4)
+            .gap(8)
+            .items_center()
+            .rounded_md()
+            .hover(|s| s.bg(theme.muted))
+            .children_with_response(|ui| {
+                if any_running {
+                    ui.spinner().size(14);
+                } else {
+                    ui.icon(IconName::Layers)
+                        .size(15)
+                        .text_color(theme.muted_foreground);
+                }
+                ui.text(&summary_text).muted().w_fill();
+                ui.icon(if expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size(14)
+                .text_color(theme.muted_foreground);
+            });
+
+        if row_resp.clicked() {
+            if expanded {
+                drafts.expanded_step_groups.remove(group_key);
+            } else {
+                drafts.expanded_step_groups.insert(group_key.to_owned());
+            }
+        }
+
+        if expanded {
+            ui.column().w_fill().pl(14).gap(8).children(|ui| {
+                for item in steps {
+                    ui.key(&item.id, |ui| match &item.kind {
+                        ItemKind::Reasoning { text, streaming } => {
+                            let label = if *streaming {
+                                t!("timeline-thinking").to_string()
+                            } else {
+                                t!("timeline-reasoning", chars = text.chars().count()).to_string()
+                            };
+                            ui.collapsible(label).default_open(false).children(|ui| {
+                                ui.column()
+                                    .w_fill()
+                                    .p(10)
+                                    .bg(theme.muted)
+                                    .rounded_md()
+                                    .children(|ui| {
+                                        ui.text(text).text_sm().muted().w_fill().selectable();
+                                    });
+                            });
+                        }
+                        ItemKind::ToolCall(call) => {
+                            if let Some(a) = render_tool_call(ui, call) {
+                                action = Some(a);
+                            }
+                        }
+                        _ => {}
+                    });
+                }
+            });
+        }
+    });
+
+    action
+}
+
+fn render_agent_turn(
+    ui: &mut Ui<'_>,
+    message: &Item,
+    turn_end: Option<&Item>,
+) -> Option<TimelineAction> {
+    let mut action = None;
+    let ItemKind::AgentMessage { text, streaming } = &message.kind else {
+        return None;
+    };
+
+    ui.column().w_fill().gap(8).children(|ui| {
+        render_markdown(ui, text);
+
+        if *streaming {
+            ui.row().gap(6).items_center().children(|ui| {
+                ui.spinner().size(12);
+                ui.text(t!("status-streaming")).text_sm().muted();
+            });
+        } else {
+            // Subtle muted action row matching Verre desktop: [Copy] [Raw] 15s
+            ui.row().w_fill().gap(4).items_center().children(|ui| {
+                if !text.trim().is_empty()
+                    && ui
+                        .button(t!("action-copy"))
+                        .icon(IconName::Copy)
+                        .icon_only()
+                        .tooltip(t!("action-copy"))
+                        .small()
+                        .ghost()
+                        .clicked()
+                {
+                    ui.copy_text(text);
+                    ui.toast(t!("timeline-copied-response"));
+                }
+
+                if ui
+                    .button(t!("header-raw"))
+                    .icon(IconName::GitBranch)
+                    .icon_only()
+                    .tooltip(t!("drawer-tab-raw"))
+                    .small()
+                    .ghost()
+                    .clicked()
+                {
+                    action = Some(TimelineAction::OpenRawLog);
+                }
+
+                if let Some(Item {
+                    kind:
+                        ItemKind::TurnEnd {
+                            stop_reason,
+                            duration_ms,
+                            ..
+                        },
+                    ..
+                }) = turn_end
+                {
+                    let mut meta = Vec::new();
+                    match stop_reason {
+                        StopReason::EndTurn => {}
+                        StopReason::Cancelled => meta.push(t!("timeline-cancelled").to_string()),
+                        StopReason::MaxTokens => meta.push("Max tokens".into()),
+                        StopReason::Refusal => meta.push("Refused".into()),
+                        StopReason::Error => meta.push(t!("status-error").to_string()),
+                    }
+                    if let Some(ms) = duration_ms {
+                        meta.push(format_duration(*ms));
+                    }
+                    if !meta.is_empty() {
+                        ui.text(meta.join(" · ")).text_sm().muted().ml(4);
+                    }
+                }
+            });
+        }
+    });
+
+    action
+}
+
+fn render_single_item(
     ui: &mut Ui<'_>,
     item: &Item,
     drafts: &mut QuestionDrafts,
@@ -89,20 +367,24 @@ fn render_item(
 
     match &item.kind {
         ItemKind::UserMessage { content } => {
-            ui.row().w_fill().children(|ui| {
+            // Right-aligned soft sky-blue pill matching Verre desktop
+            ui.row().w_fill().py(4).children(|ui| {
                 ui.spacer();
                 ui.column()
-                    .max_w(720)
-                    .p(12)
+                    .max_w(580)
+                    .px(16)
+                    .py(10)
                     .gap(6)
                     .bg(sem.user_bubble_bg)
-                    .bordered()
-                    .rounded_lg()
+                    .rounded(16)
                     .children(|ui| {
                         for (idx, block) in content.iter().enumerate() {
                             ui.key(idx, |ui| match block {
                                 ContentBlock::Text { text } => {
-                                    ui.text(text).w_fill().selectable();
+                                    ui.text(text)
+                                        .text_color(sem.user_bubble_fg)
+                                        .w_fill()
+                                        .selectable();
                                 }
                                 ContentBlock::File { path, name } => {
                                     let label = name.as_deref().unwrap_or(path.as_str());
@@ -124,52 +406,6 @@ fn render_item(
                         }
                     });
             });
-        }
-
-        ItemKind::AgentMessage { text, streaming } => {
-            ui.column().w_fill().gap(6).children(|ui| {
-                render_markdown(ui, text);
-                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    if *streaming {
-                        ui.spinner().size(12);
-                        ui.text(t!("status-streaming")).text_sm().muted();
-                    } else if !text.trim().is_empty()
-                        && ui
-                            .button(t!("action-copy"))
-                            .icon(IconName::Copy)
-                            .small()
-                            .ghost()
-                            .clicked()
-                    {
-                        ui.copy_text(text);
-                        ui.toast(t!("timeline-copied-response"));
-                    }
-                });
-            });
-        }
-
-        ItemKind::Reasoning { text, streaming } => {
-            let header = if *streaming {
-                t!("timeline-thinking").to_string()
-            } else {
-                t!("timeline-reasoning", chars = text.chars().count()).to_string()
-            };
-            ui.collapsible(header).default_open(false).children(|ui| {
-                ui.column()
-                    .w_fill()
-                    .p(10)
-                    .bg(theme.muted)
-                    .rounded_md()
-                    .children(|ui| {
-                        ui.text(text).text_sm().muted().w_fill().selectable();
-                    });
-            });
-        }
-
-        ItemKind::ToolCall(call) => {
-            if let Some(a) = render_tool_call(ui, call) {
-                action = Some(a);
-            }
         }
 
         ItemKind::Plan { entries } => {
@@ -231,8 +467,8 @@ fn render_item(
 
         ItemKind::TurnEnd {
             stop_reason,
-            usage,
             duration_ms,
+            ..
         } => {
             let mut parts = Vec::new();
             match stop_reason {
@@ -243,21 +479,7 @@ fn render_item(
                 StopReason::Error => parts.push(t!("status-error").to_string()),
             }
             if let Some(ms) = duration_ms {
-                if *ms >= 1000 {
-                    parts.push(format!("{:.1}s", *ms as f64 / 1000.0));
-                } else {
-                    parts.push(format!("{ms}ms"));
-                }
-            }
-            if let Some(u) = usage {
-                if let (Some(inp), Some(out)) = (u.input, u.output) {
-                    parts.push(format!("in {inp} / out {out}"));
-                }
-                if let (Some(used), Some(win)) = (u.context_used, u.context_window) {
-                    if win > 0 {
-                        parts.push(format!("ctx {:.0}%", (used as f64 / win as f64) * 100.0));
-                    }
-                }
+                parts.push(format_duration(*ms));
             }
             if !parts.is_empty() {
                 ui.row().w_fill().py(2).children(|ui| {
@@ -265,6 +487,8 @@ fn render_item(
                 });
             }
         }
+
+        _ => {}
     }
 
     action
@@ -280,12 +504,20 @@ fn render_tool_call(ui: &mut Ui<'_>, call: &ToolCall) -> Option<TimelineAction> 
         ToolStatus::Failed => "failed",
         ToolStatus::Cancelled => "cancelled",
     };
-    let label = match &call.name {
+    let raw_label = match &call.name {
         Some(name) if !call.title.is_empty() && call.title != *name => {
             format!("[{status_tag}] {name}: {}", call.title)
         }
         Some(name) => format!("[{status_tag}] {name}"),
         None => format!("[{status_tag}] {}", call.title),
+    };
+    // Keep tool summary single-line and bounded so long bash commands never overflow horizontally
+    let label = if raw_label.chars().count() > 86 {
+        let mut s: String = raw_label.chars().take(85).collect();
+        s.push('…');
+        s
+    } else {
+        raw_label
     };
 
     ui.collapsible(label).default_open(false).children(|ui| {
@@ -330,7 +562,11 @@ fn render_tool_call(ui: &mut Ui<'_>, call: &ToolCall) -> Option<TimelineAction> 
                             ..
                         } => {
                             if let Some(cmd) = command {
-                                ui.text(format!("$ {cmd}")).mono().text_sm().font_semibold();
+                                ui.text(format!("$ {cmd}"))
+                                    .mono()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .w_fill();
                             }
                             if !output.is_empty() {
                                 ui.scroll().w_fill().max_h(220).both_axes().children(|ui| {

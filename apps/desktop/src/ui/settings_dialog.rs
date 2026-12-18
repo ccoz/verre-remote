@@ -43,7 +43,7 @@ pub fn show_settings_dialog(
     ui.dialog(SETTINGS_DIALOG_KEY)
         .title(t!("settings-title"))
         .children(|ui| {
-            ui.scroll().w(520).max_h(560).children(|ui| {
+            ui.scroll().w_fill().max_h(520).children(|ui| {
                 ui.column().w_fill().gap(16).children(|ui| {
                     // Appearance & Language section
                     ui.row().w_fill().gap(16).children(|ui| {

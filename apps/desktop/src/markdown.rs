@@ -390,17 +390,17 @@ pub fn render_markdown(ui: &mut Ui<'_>, text: &str) {
                         .w_fill()
                         .bg(sem.code_bg)
                         .bordered()
-                        .rounded_md()
+                        .rounded(10)
                         .children(|ui| {
                             ui.row()
                                 .w_fill()
-                                .px(10)
-                                .py(5)
+                                .px(12)
+                                .py(6)
                                 .items_center()
-                                .bg(theme.muted)
+                                .bg(sem.code_header_bg)
                                 .children(|ui| {
                                     let label = if lang.is_empty() {
-                                        "code"
+                                        "text"
                                     } else {
                                         lang.as_str()
                                     };
@@ -409,6 +409,8 @@ pub fn render_markdown(ui: &mut Ui<'_>, text: &str) {
                                     if ui
                                         .button(t!("action-copy"))
                                         .icon(IconName::Copy)
+                                        .icon_only()
+                                        .tooltip(t!("action-copy"))
                                         .small()
                                         .ghost()
                                         .clicked()
@@ -422,7 +424,8 @@ pub fn render_markdown(ui: &mut Ui<'_>, text: &str) {
                                 .w_fill()
                                 .max_h(360)
                                 .both_axes()
-                                .p(10)
+                                .px(14)
+                                .py(12)
                                 .children(|ui| {
                                     ui.text(code).mono().text_sm().selectable();
                                 });

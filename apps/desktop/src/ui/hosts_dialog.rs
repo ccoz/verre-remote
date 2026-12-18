@@ -72,7 +72,7 @@ pub fn show_hosts_dialog(
     ui.dialog(HOSTS_DIALOG_KEY)
         .title(t!("hosts-dialog-title"))
         .children(|ui| {
-            ui.column().w(500).gap(14).children(|ui| {
+            ui.column().w_fill().gap(14).children(|ui| {
                 if !hosts.is_empty() {
                     ui.text(t!("hosts-paired")).font_semibold().text_sm();
                     ui.column().w_fill().gap(6).children(|ui| {

@@ -1,34 +1,41 @@
-use cpui::{t, IconName, Ui};
+use std::collections::{HashMap, HashSet};
+
+use cpui::{t, IconName, Side, Ui};
 use verre_client::ConnectionState;
-use verre_proto::{rpc::SearchHit, Project, ThreadStatus, ThreadSummary};
+use verre_proto::{rpc::SearchHit, AgentInfo, Project, ThreadStatus, ThreadSummary};
 
 use crate::{
     hosts::{now_ms, HostProfile},
-    ui::{format_relative_time, short_path},
+    theme::semantics,
+    ui::{draw_agent_badge, draw_verre_mark, format_relative_time, is_quick_chat, normalize_path},
 };
 
 pub enum SidebarAction {
+    CollapseSidebar,
     OpenHostsDialog,
     OpenSettingsDialog,
     SwitchHost(String),
     Reconnect,
     Refresh,
-    NewThread,
-    SelectProject(Option<String>),
+    NewThread(Option<String>),
     SelectThread(String),
     SearchSubmit(String),
     SearchClear,
     ToggleShowArchived,
+    ToggleProjectCollapsed(String),
 }
 
 pub struct SidebarView<'a> {
     pub hosts: &'a [HostProfile],
     pub active_host: Option<&'a HostProfile>,
     pub connection: &'a ConnectionState,
+    pub agents: &'a [AgentInfo],
     pub projects: &'a [Project],
-    pub selected_project: Option<&'a str>,
+    pub quick_chat_dirs: &'a [String],
+    pub collapsed_projects: &'a HashSet<String>,
     pub threads: &'a [ThreadSummary],
     pub active_thread_id: Option<&'a str>,
+    pub search_open: &'a mut bool,
     pub search_query: &'a mut String,
     pub search_hits: Option<&'a [SearchHit]>,
     pub show_archived: bool,
@@ -37,17 +44,518 @@ pub struct SidebarView<'a> {
 pub fn show_sidebar(ui: &mut Ui<'_>, view: SidebarView<'_>) -> Option<SidebarAction> {
     let mut action = None;
     let theme = ui.theme();
+    let sem = semantics(&theme);
     let now = now_ms();
+    let insets = ui.title_bar_insets();
+    let connected = matches!(view.connection, ConnectionState::Connected { .. });
 
-    ui.column().fill().bg(theme.surface).children(|ui| {
-        // Top host bar
+    ui.column().fill().bg(sem.sidebar_bg).children(|ui| {
+        // 48px integrated top bar matching Verre desktop
+        let bar_h = insets.height.max(46.0);
         ui.row()
             .w_fill()
-            .px(12)
-            .py(10)
-            .gap(6)
+            .h(bar_h)
+            .pl(if insets.left > 0.0 {
+                insets.left + 8.0
+            } else {
+                14.0
+            })
+            .pr(10)
+            .gap(8)
+            .items_center()
+            .drag_window()
+            .children(|ui| {
+                draw_verre_mark(ui, 16.0);
+                ui.text("Verre").font_semibold();
+                ui.spacer();
+                if ui
+                    .button(t!("sidebar-collapse-tooltip"))
+                    .icon(IconName::Sidebar)
+                    .icon_only()
+                    .tooltip(t!("sidebar-collapse-tooltip"))
+                    .small()
+                    .ghost()
+                    .clicked()
+                {
+                    action = Some(SidebarAction::CollapseSidebar);
+                }
+            });
+
+        // Search + New chat action row (matches Verre's calm search/compose row)
+        ui.row()
+            .w_fill()
+            .px(10)
+            .pb(6)
+            .gap(4)
             .items_center()
             .children(|ui| {
+                if *view.search_open || !view.search_query.is_empty() {
+                    let res = ui
+                        .text_input(view.search_query)
+                        .placeholder(t!("sidebar-search-placeholder"))
+                        .icon(IconName::Search)
+                        .small()
+                        .clearable()
+                        .autofocus()
+                        .w_fill()
+                        .response();
+                    if res.submitted() {
+                        let q = view.search_query.trim().to_owned();
+                        if q.is_empty() {
+                            *view.search_open = false;
+                            action = Some(SidebarAction::SearchClear);
+                        } else {
+                            action = Some(SidebarAction::SearchSubmit(q));
+                        }
+                    } else if res.changed() && view.search_query.trim().is_empty() {
+                        action = Some(SidebarAction::SearchClear);
+                    }
+                    if ui
+                        .button(t!("action-close"))
+                        .icon(IconName::Close)
+                        .icon_only()
+                        .tooltip(t!("action-close"))
+                        .small()
+                        .ghost()
+                        .clicked()
+                    {
+                        *view.search_open = false;
+                        action = Some(SidebarAction::SearchClear);
+                    }
+                } else {
+                    let (_, resp) = ui
+                        .row()
+                        .w_fill()
+                        .px(8)
+                        .py(6)
+                        .gap(8)
+                        .items_center()
+                        .rounded_md()
+                        .hover(|s| s.bg(sem.sidebar_row_hover))
+                        .children_with_response(|ui| {
+                            ui.icon(IconName::Search)
+                                .size(14)
+                                .text_color(theme.muted_foreground);
+                            ui.text(t!("sidebar-search")).muted();
+                        });
+                    if resp.clicked() {
+                        *view.search_open = true;
+                    }
+                    if ui
+                        .button(t!("sidebar-new-chat"))
+                        .icon(IconName::Edit)
+                        .icon_only()
+                        .tooltip(t!("sidebar-new-chat"))
+                        .small()
+                        .ghost()
+                        .disabled(!connected)
+                        .clicked()
+                    {
+                        action = Some(SidebarAction::NewThread(None));
+                    }
+                }
+            });
+
+        // Main scrollable Projects + Quick Chats area
+        ui.scroll().fill().px(8).py(4).children(|ui| {
+            // Search results mode
+            if let Some(hits) = view.search_hits {
+                ui.row().w_fill().px(6).pb(6).items_center().children(|ui| {
+                    ui.text(t!("sidebar-search-results", count = hits.len()))
+                        .text_sm()
+                        .muted();
+                    ui.spacer();
+                    if ui.button(t!("action-clear")).small().ghost().clicked() {
+                        *view.search_open = false;
+                        action = Some(SidebarAction::SearchClear);
+                    }
+                });
+                if hits.is_empty() {
+                    ui.text(t!("sidebar-no-matches")).text_sm().muted().m(8);
+                } else {
+                    for hit in hits {
+                        ui.key(&hit.thread.id, |ui| {
+                            if render_thread_row(
+                                ui,
+                                &hit.thread,
+                                view.active_thread_id == Some(hit.thread.id.as_str()),
+                                now,
+                                Some(&strip_mark_tags(&hit.snippet)),
+                            ) {
+                                action = Some(SidebarAction::SelectThread(hit.thread.id.clone()));
+                            }
+                        });
+                    }
+                }
+                return;
+            }
+
+            if view.active_host.is_none() {
+                ui.column().w_fill().p(12).gap(6).children(|ui| {
+                    ui.text(t!("sidebar-empty-no-host"))
+                        .text_sm()
+                        .muted()
+                        .w_fill();
+                });
+                return;
+            }
+
+            let hidden_keys: HashSet<String> = view
+                .projects
+                .iter()
+                .filter(|p| p.hidden)
+                .map(|p| normalize_path(&p.path))
+                .collect();
+
+            let visible_projects: Vec<&Project> = view
+                .projects
+                .iter()
+                .filter(|p| !p.hidden && !is_quick_chat(Some(&p.path), view.quick_chat_dirs))
+                .collect();
+
+            let project_key_set: HashSet<String> = visible_projects
+                .iter()
+                .map(|p| normalize_path(&p.path))
+                .collect();
+
+            let root_threads: Vec<&ThreadSummary> = view
+                .threads
+                .iter()
+                .filter(|t| !t.internal && t.parent.is_none())
+                .filter(|t| view.show_archived || !t.archived)
+                .filter(|t| {
+                    t.cwd
+                        .as_deref()
+                        .is_none_or(|c| !hidden_keys.contains(&normalize_path(c)))
+                })
+                .collect();
+
+            let archived_count = view
+                .threads
+                .iter()
+                .filter(|t| !t.internal && t.parent.is_none() && t.archived)
+                .count();
+
+            // Partition threads into project groups vs quick chats
+            let mut by_project: HashMap<String, Vec<&ThreadSummary>> = HashMap::new();
+            let mut quick_threads: Vec<&ThreadSummary> = Vec::new();
+            let mut pinned_threads: Vec<&ThreadSummary> = Vec::new();
+
+            for th in &root_threads {
+                if th.pinned {
+                    pinned_threads.push(*th);
+                    continue;
+                }
+                if is_quick_chat(th.cwd.as_deref(), view.quick_chat_dirs) {
+                    quick_threads.push(*th);
+                } else if let Some(cwd) = th.cwd.as_deref() {
+                    let k = normalize_path(cwd);
+                    if project_key_set.contains(&k) {
+                        by_project.entry(k).or_default().push(*th);
+                    } else {
+                        quick_threads.push(*th);
+                    }
+                } else {
+                    quick_threads.push(*th);
+                }
+            }
+
+            // Pinned section (only when pinned threads exist)
+            if !pinned_threads.is_empty() {
+                ui.row()
+                    .w_fill()
+                    .px(6)
+                    .pt(4)
+                    .pb(4)
+                    .items_center()
+                    .children(|ui| {
+                        ui.text(t!("sidebar-pinned"))
+                            .text_sm()
+                            .muted()
+                            .font_medium();
+                    });
+                for th in &pinned_threads {
+                    ui.key(("pin", &th.id), |ui| {
+                        if render_thread_row(
+                            ui,
+                            th,
+                            view.active_thread_id == Some(th.id.as_str()),
+                            now,
+                            None,
+                        ) {
+                            action = Some(SidebarAction::SelectThread(th.id.clone()));
+                        }
+                    });
+                }
+            }
+
+            // Section 1: Projects (项目)
+            ui.row()
+                .w_fill()
+                .px(6)
+                .pt(8)
+                .pb(4)
+                .gap(4)
+                .items_center()
+                .children(|ui| {
+                    ui.text(t!("sidebar-projects"))
+                        .text_sm()
+                        .muted()
+                        .font_medium();
+                    ui.spacer();
+                    if archived_count > 0
+                        && ui
+                            .button(if view.show_archived {
+                                t!("sidebar-hide-archived", count = archived_count)
+                            } else {
+                                t!("sidebar-show-archived", count = archived_count)
+                            })
+                            .icon(IconName::Filter)
+                            .icon_only()
+                            .tooltip(if view.show_archived {
+                                t!("sidebar-hide-archived", count = archived_count)
+                            } else {
+                                t!("sidebar-show-archived", count = archived_count)
+                            })
+                            .small()
+                            .ghost()
+                            .clicked()
+                    {
+                        action = Some(SidebarAction::ToggleShowArchived);
+                    }
+                    if ui
+                        .button(t!("settings-host-projects"))
+                        .icon(IconName::FolderPlus)
+                        .icon_only()
+                        .tooltip(t!("settings-host-projects"))
+                        .small()
+                        .ghost()
+                        .clicked()
+                    {
+                        action = Some(SidebarAction::OpenSettingsDialog);
+                    }
+                });
+
+            if visible_projects.is_empty() {
+                ui.column().w_fill().px(10).py(4).children(|ui| {
+                    ui.text(t!("sidebar-no-projects"))
+                        .text_sm()
+                        .muted()
+                        .w_fill();
+                });
+            } else {
+                for proj in &visible_projects {
+                    let key = normalize_path(&proj.path);
+                    let collapsed = view.collapsed_projects.contains(&key);
+                    let proj_threads = by_project.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+
+                    ui.key(("proj", &proj.path), |ui| {
+                        ui.row()
+                            .w_fill()
+                            .px(6)
+                            .py(4)
+                            .gap(6)
+                            .items_center()
+                            .rounded_md()
+                            .hover(|s| s.bg(sem.sidebar_row_hover))
+                            .children(|ui| {
+                                let (_, header_resp) = ui
+                                    .row()
+                                    .w_fill()
+                                    .gap(6)
+                                    .items_center()
+                                    .children_with_response(|ui| {
+                                        ui.icon(if collapsed {
+                                            IconName::ChevronRight
+                                        } else {
+                                            IconName::ChevronDown
+                                        })
+                                        .size(12)
+                                        .text_color(theme.muted_foreground);
+                                        ui.icon(if collapsed {
+                                            IconName::Folder
+                                        } else {
+                                            IconName::FolderOpen
+                                        })
+                                        .size(14)
+                                        .text_color(theme.muted_foreground);
+                                        ui.text(&proj.name).font_medium().truncate().w_fill();
+                                        ui.text(proj_threads.len()).text_sm().muted();
+                                    });
+                                if header_resp.clicked() {
+                                    action =
+                                        Some(SidebarAction::ToggleProjectCollapsed(key.clone()));
+                                }
+                                if ui
+                                    .button(t!("sidebar-new-chat"))
+                                    .icon(IconName::Plus)
+                                    .icon_only()
+                                    .tooltip(t!("sidebar-new-chat"))
+                                    .small()
+                                    .ghost()
+                                    .disabled(!connected)
+                                    .clicked()
+                                {
+                                    action =
+                                        Some(SidebarAction::NewThread(Some(proj.path.clone())));
+                                }
+                            });
+
+                        if !collapsed {
+                            ui.column().w_fill().pl(12).gap(1).children(|ui| {
+                                for th in proj_threads {
+                                    ui.key(&th.id, |ui| {
+                                        if render_thread_row(
+                                            ui,
+                                            th,
+                                            view.active_thread_id == Some(th.id.as_str()),
+                                            now,
+                                            None,
+                                        ) {
+                                            action =
+                                                Some(SidebarAction::SelectThread(th.id.clone()));
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                    });
+                }
+            }
+
+            // Section 2: Quick chats (快速对话)
+            ui.row()
+                .w_fill()
+                .px(6)
+                .pt(12)
+                .pb(4)
+                .gap(6)
+                .items_center()
+                .children(|ui| {
+                    ui.text(t!("sidebar-quick-chats"))
+                        .text_sm()
+                        .muted()
+                        .font_medium();
+                    ui.spacer();
+                    if !quick_threads.is_empty() {
+                        ui.text(quick_threads.len()).text_sm().muted();
+                    }
+                    if ui
+                        .button(t!("sidebar-new-chat"))
+                        .icon(IconName::Edit)
+                        .icon_only()
+                        .tooltip(t!("sidebar-new-chat"))
+                        .small()
+                        .ghost()
+                        .disabled(!connected)
+                        .clicked()
+                    {
+                        action = Some(SidebarAction::NewThread(None));
+                    }
+                });
+
+            if quick_threads.is_empty() && visible_projects.is_empty() {
+                ui.column().w_fill().px(10).py(4).children(|ui| {
+                    ui.text(t!("sidebar-empty-threads"))
+                        .text_sm()
+                        .muted()
+                        .w_fill();
+                });
+            } else {
+                ui.column().w_fill().gap(1).children(|ui| {
+                    for th in &quick_threads {
+                        ui.key(&th.id, |ui| {
+                            if render_thread_row(
+                                ui,
+                                th,
+                                view.active_thread_id == Some(th.id.as_str()),
+                                now,
+                                None,
+                            ) {
+                                action = Some(SidebarAction::SelectThread(th.id.clone()));
+                            }
+                        });
+                    }
+                });
+            }
+        });
+
+        // Bottom footer bar (matches Verre desktop bottom-left: Settings, Rate limits, Remote host status)
+        ui.row()
+            .w_fill()
+            .h(42)
+            .px(10)
+            .gap(4)
+            .items_center()
+            .children(|ui| {
+                if ui
+                    .button(t!("action-settings"))
+                    .icon(IconName::Settings)
+                    .icon_only()
+                    .tooltip(t!("sidebar-tooltip-settings"))
+                    .small()
+                    .ghost()
+                    .clicked()
+                {
+                    action = Some(SidebarAction::OpenSettingsDialog);
+                }
+
+                // Rate-limits / usage popover button (matches Verre's gauge icon)
+                let usage_btn = ui
+                    .button(t!("sidebar-usage-tooltip"))
+                    .icon(IconName::Timer)
+                    .icon_only()
+                    .tooltip(t!("sidebar-usage-tooltip"))
+                    .small()
+                    .ghost()
+                    .response();
+                ui.popover(&usage_btn)
+                    .side(Side::Top)
+                    .w(280)
+                    .children(|ui| {
+                        ui.column().w_fill().gap(8).children(|ui| {
+                            ui.text(t!("sidebar-usage-tooltip"))
+                                .font_semibold()
+                                .text_sm();
+                            let with_limits: Vec<&AgentInfo> = view
+                                .agents
+                                .iter()
+                                .filter(|a| !a.rate_limits.is_empty())
+                                .collect();
+                            if with_limits.is_empty() {
+                                ui.text(t!("sidebar-no-rate-limits"))
+                                    .text_sm()
+                                    .muted()
+                                    .w_fill();
+                            } else {
+                                for agent in with_limits {
+                                    ui.key(&agent.id, |ui| {
+                                        ui.column().w_fill().gap(4).children(|ui| {
+                                            ui.text(&agent.name).text_sm().font_medium();
+                                            for rl in &agent.rate_limits {
+                                                let pct = rl.used_percent.clamp(0.0, 100.0);
+                                                ui.row().w_fill().gap(8).items_center().children(
+                                                    |ui| {
+                                                        ui.text(&rl.label)
+                                                            .text_sm()
+                                                            .muted()
+                                                            .w_fill();
+                                                        ui.text(format!("{pct:.0}%"))
+                                                            .text_sm()
+                                                            .mono();
+                                                    },
+                                                );
+                                            }
+                                        });
+                                    });
+                                }
+                            }
+                        });
+                    });
+
+                ui.spacer();
+
+                // Subtle remote host indicator pill (click to switch/pair hosts)
                 let dot_color = match view.connection {
                     ConnectionState::Connected { .. } => theme.success,
                     ConnectionState::Connecting | ConnectionState::Reconnecting { .. } => {
@@ -56,20 +564,54 @@ pub fn show_sidebar(ui: &mut Ui<'_>, view: SidebarView<'_>) -> Option<SidebarAct
                     ConnectionState::Unauthorized { .. } => theme.danger,
                     ConnectionState::Disconnected => theme.muted_foreground,
                 };
-
-                ui.row()
-                    .w(8)
-                    .h(8)
-                    .rounded_full()
-                    .bg(dot_color)
-                    .children(|_| {});
-
-                let host_title = view
+                let host_label = view
                     .active_host
                     .map(|h| h.name.clone())
                     .unwrap_or_else(|| t!("sidebar-no-host").to_string());
-                if ui.button(host_title).ghost().small().w_fill().clicked() {
+
+                let (_, host_resp) = ui
+                    .row()
+                    .max_w(140)
+                    .px(8)
+                    .py(4)
+                    .gap(6)
+                    .items_center()
+                    .rounded_md()
+                    .hover(|s| s.bg(sem.sidebar_row_hover))
+                    .children_with_response(|ui| {
+                        ui.row()
+                            .w(7)
+                            .h(7)
+                            .rounded_full()
+                            .bg(dot_color)
+                            .children(|_| {});
+                        ui.text(host_label).text_sm().muted().truncate();
+                    });
+                if host_resp.clicked() {
                     action = Some(SidebarAction::OpenHostsDialog);
+                }
+
+                // Quick host switcher dropdown when multiple hosts exist
+                if view.hosts.len() > 1 {
+                    let more_hosts = ui
+                        .button(t!("sidebar-hosts-tooltip"))
+                        .icon(IconName::ChevronUpDown)
+                        .icon_only()
+                        .tooltip(t!("sidebar-hosts-tooltip"))
+                        .small()
+                        .ghost()
+                        .response();
+                    ui.dropdown_menu(&more_hosts)
+                        .side(Side::Top)
+                        .children(|ui| {
+                            for host in view.hosts {
+                                ui.key(&host.id, |ui| {
+                                    if ui.menu_item(&host.name).clicked() {
+                                        action = Some(SidebarAction::SwitchHost(host.id.clone()));
+                                    }
+                                });
+                            }
+                        });
                 }
 
                 if matches!(
@@ -102,233 +644,7 @@ pub fn show_sidebar(ui: &mut Ui<'_>, view: SidebarView<'_>) -> Option<SidebarAct
                 {
                     action = Some(SidebarAction::Refresh);
                 }
-
-                if ui
-                    .button(t!("action-settings"))
-                    .icon(IconName::Settings)
-                    .icon_only()
-                    .tooltip(t!("sidebar-tooltip-settings"))
-                    .small()
-                    .ghost()
-                    .clicked()
-                {
-                    action = Some(SidebarAction::OpenSettingsDialog);
-                }
             });
-
-        // Quick multi-host strip when more than one host is saved
-        if view.hosts.len() > 1 {
-            ui.flow().w_fill().px(12).pb(6).gap(4).children(|ui| {
-                for host in view.hosts {
-                    ui.key(&host.id, |ui| {
-                        let selected = view.active_host.is_some_and(|a| a.id == host.id);
-                        let btn = ui.button(&host.name).small();
-                        let btn = if selected { btn.primary() } else { btn.ghost() };
-                        if btn.clicked() && !selected {
-                            action = Some(SidebarAction::SwitchHost(host.id.clone()));
-                        }
-                    });
-                }
-            });
-        }
-
-        ui.separator();
-
-        // Search + New Chat row
-        ui.column().w_fill().p(10).gap(8).children(|ui| {
-            ui.row().w_fill().gap(6).items_center().children(|ui| {
-                let connected = matches!(view.connection, ConnectionState::Connected { .. });
-                if ui
-                    .button(t!("sidebar-new-chat"))
-                    .icon(IconName::Plus)
-                    .primary()
-                    .small()
-                    .w_fill()
-                    .disabled(!connected)
-                    .clicked()
-                {
-                    action = Some(SidebarAction::NewThread);
-                }
-            });
-
-            let search_res = ui
-                .text_input(view.search_query)
-                .placeholder(t!("sidebar-search-placeholder"))
-                .icon(IconName::Search)
-                .small()
-                .clearable()
-                .w_fill()
-                .response();
-            if search_res.submitted() {
-                let q = view.search_query.trim().to_owned();
-                if q.is_empty() {
-                    action = Some(SidebarAction::SearchClear);
-                } else {
-                    action = Some(SidebarAction::SearchSubmit(q));
-                }
-            } else if search_res.changed() && view.search_query.trim().is_empty() {
-                action = Some(SidebarAction::SearchClear);
-            }
-
-            // Project filter dropdown
-            let visible_projects: Vec<&Project> =
-                view.projects.iter().filter(|p| !p.hidden).collect();
-            if !visible_projects.is_empty() {
-                let mut current_proj = view.selected_project.unwrap_or("").to_owned();
-                let mut opts: Vec<(String, String)> =
-                    vec![(String::new(), t!("sidebar-all-projects").to_string())];
-                for proj in &visible_projects {
-                    opts.push((
-                        proj.path.clone(),
-                        format!("{} ({})", proj.name, proj.root_thread_count),
-                    ));
-                }
-                if ui
-                    .select(&mut current_proj, &opts)
-                    .small()
-                    .w_fill()
-                    .changed()
-                {
-                    action = Some(SidebarAction::SelectProject(
-                        (!current_proj.is_empty()).then_some(current_proj),
-                    ));
-                }
-            }
-        });
-
-        ui.separator();
-
-        // Thread list or search results
-        ui.scroll().fill().px(8).py(6).children(|ui| {
-            if let Some(hits) = view.search_hits {
-                ui.row().w_fill().px(6).pb(6).items_center().children(|ui| {
-                    ui.text(t!("sidebar-search-results", count = hits.len()))
-                        .text_sm()
-                        .muted();
-                    ui.spacer();
-                    if ui.button(t!("action-clear")).small().ghost().clicked() {
-                        action = Some(SidebarAction::SearchClear);
-                    }
-                });
-                if hits.is_empty() {
-                    ui.text(t!("sidebar-no-matches")).text_sm().muted().m(8);
-                } else {
-                    for hit in hits {
-                        ui.key(&hit.thread.id, |ui| {
-                            if render_thread_row(
-                                ui,
-                                &hit.thread,
-                                view.active_thread_id == Some(hit.thread.id.as_str()),
-                                now,
-                                Some(&strip_mark_tags(&hit.snippet)),
-                            ) {
-                                action = Some(SidebarAction::SelectThread(hit.thread.id.clone()));
-                            }
-                        });
-                    }
-                }
-                return;
-            }
-
-            let hidden_projects: std::collections::HashSet<&str> = view
-                .projects
-                .iter()
-                .filter(|p| p.hidden)
-                .map(|p| p.path.as_str())
-                .collect();
-
-            let filtered: Vec<&ThreadSummary> = view
-                .threads
-                .iter()
-                .filter(|t| !t.internal && t.parent.is_none())
-                .filter(|t| view.show_archived || !t.archived)
-                .filter(|t| {
-                    t.cwd
-                        .as_deref()
-                        .is_none_or(|cwd| !hidden_projects.contains(cwd))
-                })
-                .filter(|t| {
-                    view.selected_project
-                        .is_none_or(|p| t.cwd.as_deref() == Some(p))
-                })
-                .collect();
-
-            let archived_count = view
-                .threads
-                .iter()
-                .filter(|t| !t.internal && t.parent.is_none() && t.archived)
-                .count();
-
-            if filtered.is_empty() {
-                ui.column().w_fill().p(16).gap(6).children(|ui| {
-                    let msg = if view.active_host.is_none() {
-                        t!("sidebar-empty-no-host")
-                    } else {
-                        t!("sidebar-empty-threads")
-                    };
-                    ui.text(msg).text_sm().muted().w_fill();
-                });
-            } else {
-                let pinned: Vec<&&ThreadSummary> = filtered.iter().filter(|t| t.pinned).collect();
-                let regular: Vec<&&ThreadSummary> = filtered.iter().filter(|t| !t.pinned).collect();
-
-                if !pinned.is_empty() {
-                    ui.sidebar_label(t!("sidebar-pinned"));
-                    for t in &pinned {
-                        ui.key(&t.id, |ui| {
-                            if render_thread_row(
-                                ui,
-                                t,
-                                view.active_thread_id == Some(t.id.as_str()),
-                                now,
-                                None,
-                            ) {
-                                action = Some(SidebarAction::SelectThread(t.id.clone()));
-                            }
-                        });
-                    }
-                }
-
-                if !regular.is_empty() {
-                    if !pinned.is_empty() {
-                        ui.sidebar_label(t!("sidebar-recent"));
-                    }
-                    for t in regular {
-                        ui.key(&t.id, |ui| {
-                            if render_thread_row(
-                                ui,
-                                t,
-                                view.active_thread_id == Some(t.id.as_str()),
-                                now,
-                                None,
-                            ) {
-                                action = Some(SidebarAction::SelectThread(t.id.clone()));
-                            }
-                        });
-                    }
-                }
-            }
-
-            if archived_count > 0 {
-                ui.row().w_fill().pt(8).px(4).children(|ui| {
-                    let label = if view.show_archived {
-                        t!("sidebar-hide-archived", count = archived_count)
-                    } else {
-                        t!("sidebar-show-archived", count = archived_count)
-                    };
-                    if ui
-                        .button(label)
-                        .icon(IconName::Archive)
-                        .small()
-                        .ghost()
-                        .w_fill()
-                        .clicked()
-                    {
-                        action = Some(SidebarAction::ToggleShowArchived);
-                    }
-                });
-            }
-        });
     });
 
     action
@@ -342,71 +658,59 @@ fn render_thread_row(
     snippet: Option<&str>,
 ) -> bool {
     let theme = ui.theme();
-    let bg = if selected { theme.muted } else { theme.surface };
+    let sem = semantics(&theme);
+    let bg = if selected {
+        sem.sidebar_row_active
+    } else {
+        sem.sidebar_bg
+    };
 
     let (_, resp) = ui
         .column()
         .w_fill()
         .px(8)
         .py(7)
-        .gap(3)
+        .gap(2)
         .bg(bg)
         .rounded_md()
-        .hover(|s| s.bg(theme.muted))
+        .hover(|s| {
+            s.bg(if selected {
+                sem.sidebar_row_active
+            } else {
+                sem.sidebar_row_hover
+            })
+        })
         .children_with_response(|ui| {
-            ui.row().w_fill().gap(6).items_center().children(|ui| {
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                // Status indicator or crisp colored agent mark (exact Verre sidebar style)
                 match thread.status {
                     ThreadStatus::Running => {
-                        ui.spinner().size(12);
+                        ui.spinner().size(14);
                     }
                     ThreadStatus::AwaitingInput => {
                         ui.icon(IconName::Warning)
-                            .size(13)
+                            .size(14)
                             .text_color(theme.warning);
                     }
                     ThreadStatus::Error => {
-                        ui.icon(IconName::Alert).size(13).text_color(theme.danger);
+                        ui.icon(IconName::Alert).size(14).text_color(theme.danger);
                     }
                     ThreadStatus::Idle => {
-                        if thread.live {
-                            ui.row()
-                                .w(6)
-                                .h(6)
-                                .rounded_full()
-                                .bg(theme.success)
-                                .children(|_| {});
-                        }
+                        draw_agent_badge(ui, &thread.agent_id, 15.0);
                     }
                 }
 
                 if thread.title.trim().is_empty() {
-                    ui.text(t!("sidebar-untitled"))
-                        .font_medium()
-                        .truncate()
-                        .w_fill();
-                } else {
+                    ui.text(t!("sidebar-untitled")).truncate().w_fill();
+                } else if selected {
                     ui.text(&thread.title).font_medium().truncate().w_fill();
+                } else {
+                    ui.text(&thread.title).truncate().w_fill();
                 }
+
                 ui.text(format_relative_time(thread.updated_at, now))
                     .text_sm()
                     .muted();
-            });
-
-            ui.row().w_fill().gap(6).items_center().children(|ui| {
-                ui.text(&thread.agent_id).text_sm().muted();
-                if let Some(cwd) = &thread.cwd {
-                    ui.text("·").text_sm().muted();
-                    ui.text(short_path(cwd))
-                        .text_sm()
-                        .muted()
-                        .truncate()
-                        .w_fill();
-                } else {
-                    ui.spacer();
-                }
-                if thread.archived {
-                    ui.badge(t!("status-archived"));
-                }
             });
 
             if let Some(snip) = snippet.filter(|s| !s.is_empty()) {

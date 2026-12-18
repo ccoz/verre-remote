@@ -179,21 +179,32 @@ fn headless_ui_shows_welcome_and_opens_pair_dialog() {
     let app = VerreRemoteApp::new(store, None, None).unwrap();
     let mut harness = Harness::with(Setup::new().size(1200, 780), app);
 
-    let btn = harness
-        .find(Role::Button, "Pair a remote host")
-        .expect("welcome button");
-    let bounds = btn.node.bounds();
+    assert!(harness.find(Role::Button, "Pair a remote host").is_some());
     harness.click(Role::Button, "Pair a remote host");
     harness.frame();
-    let names: Vec<_> = harness
-        .all(Role::Button)
-        .into_iter()
-        .filter_map(|e| e.name().map(str::to_owned))
-        .collect();
-    assert!(
-        harness.find(Role::Button, "Pair & Connect").is_some(),
-        "bounds={bounds:?}, buttons visible after click: {names:?}"
-    );
+    let pair_btn = harness
+        .find(Role::Button, "Pair & Connect")
+        .expect("pair submit button");
+    let dialog_el = harness
+        .find(Role::Dialog, "Remote Verre Hosts")
+        .expect("hosts dialog");
+    // Ensure Pair & Connect is completely inside the dialog bounds (no right-edge clipping)
+    if let (Some(btn_rect), Some(dlg_rect)) = (pair_btn.node.bounds(), dialog_el.node.bounds()) {
+        assert!(
+            btn_rect.x1 <= dlg_rect.x1 + 1.0,
+            "Pair & Connect button ({btn_rect:?}) overflowed dialog ({dlg_rect:?})"
+        );
+    }
+    // Collapse and expand sidebar
+    harness.click(Role::Button, "Close");
+    harness.frame();
+    harness.click(Role::Button, "Collapse sidebar");
+    harness.frame();
+    assert!(!harness.app.sidebar_open);
+    assert!(harness.find(Role::Button, "Expand sidebar").is_some());
+    harness.click(Role::Button, "Expand sidebar");
+    harness.frame();
+    assert!(harness.app.sidebar_open);
 }
 
 #[derive(Default)]

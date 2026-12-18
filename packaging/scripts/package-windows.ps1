@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.0.1",
+    [string]$Version = "0.0.2",
     [string]$Arch = "x64",
     [string]$BinPath = ""
 )

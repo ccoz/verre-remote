@@ -1,48 +1,57 @@
 use cpui::{Color, Theme};
 
-/// Calm light theme tuned to Verre's glass-like thin-client aesthetic.
+/// Verre light theme matching the native Verre desktop interface.
 pub fn light_theme() -> Theme {
     Theme {
-        background: Color::hex(0xfafafa),
+        background: Color::hex(0xfcfcfd),
         surface: Color::hex(0xffffff),
-        muted: Color::hex(0xf3f4f6),
+        muted: Color::hex(0xf2f4f7),
         muted_foreground: Color::hex(0x6b7280),
         border: Color::hex(0xe5e7eb),
         border_strong: Color::hex(0xd1d5db),
-        foreground: Color::hex(0x111827),
+        foreground: Color::hex(0x18181b),
         accent: Color::hex(0x2563eb),
         accent_hover: Color::hex(0x1d4ed8),
         accent_active: Color::hex(0x1e40af),
-        radius_sm: 5.0,
+        radius_sm: 6.0,
         radius: 8.0,
-        radius_lg: 11.0,
+        radius_lg: 14.0,
         ..Theme::light()
     }
 }
 
-/// Calm dark theme tuned to Verre / T3 Code's low-glare neutral charcoal palette.
+/// Verre dark theme matching the native Verre dark interface.
 pub fn dark_theme() -> Theme {
     Theme {
-        background: Color::hex(0x0d0e11),
-        surface: Color::hex(0x14161b),
-        muted: Color::hex(0x1b1e26),
+        background: Color::hex(0x0b0c0f),
+        surface: Color::hex(0x12141a),
+        muted: Color::hex(0x1a1d25),
         muted_foreground: Color::hex(0x9ca3af),
-        border: Color::hex(0x262a34),
-        border_strong: Color::hex(0x3a404f),
+        border: Color::hex(0x242834),
+        border_strong: Color::hex(0x363c4c),
         foreground: Color::hex(0xf3f4f6),
         accent: Color::hex(0x3b82f6),
         accent_hover: Color::hex(0x60a5fa),
         accent_active: Color::hex(0x2563eb),
-        radius_sm: 5.0,
+        radius_sm: 6.0,
         radius: 8.0,
-        radius_lg: 11.0,
+        radius_lg: 14.0,
         ..Theme::dark()
     }
 }
 
 pub struct SemanticColors {
+    pub sidebar_bg: Color,
+    pub sidebar_row_active: Color,
+    pub sidebar_row_hover: Color,
     pub user_bubble_bg: Color,
+    pub user_bubble_fg: Color,
     pub code_bg: Color,
+    pub code_header_bg: Color,
+    pub composer_bg: Color,
+    pub composer_border: Color,
+    pub rate_track_bg: Color,
+    pub rate_fill_fg: Color,
     pub diff_add_bg: Color,
     pub diff_add_fg: Color,
     pub diff_del_bg: Color,
@@ -56,8 +65,17 @@ pub struct SemanticColors {
 pub fn semantics(theme: &Theme) -> SemanticColors {
     if theme.is_dark() {
         SemanticColors {
-            user_bubble_bg: Color::hex(0x1b2234),
-            code_bg: Color::hex(0x101217),
+            sidebar_bg: Color::hex(0x11141b),
+            sidebar_row_active: Color::hex(0x1f2a3d),
+            sidebar_row_hover: Color::hex(0x191e29),
+            user_bubble_bg: Color::hex(0x1e2c44),
+            user_bubble_fg: Color::hex(0xf3f4f6),
+            code_bg: Color::hex(0x13161d),
+            code_header_bg: Color::hex(0x191d26),
+            composer_bg: Color::hex(0x14171f),
+            composer_border: Color::hex(0x292e3d),
+            rate_track_bg: Color::hex(0x2a2f3d),
+            rate_fill_fg: Color::hex(0xd1d5db),
             diff_add_bg: Color::hex(0x112a1c),
             diff_add_fg: Color::hex(0x86efac),
             diff_del_bg: Color::hex(0x2e1518),
@@ -69,8 +87,17 @@ pub fn semantics(theme: &Theme) -> SemanticColors {
         }
     } else {
         SemanticColors {
-            user_bubble_bg: Color::hex(0xeff6ff),
-            code_bg: Color::hex(0xf3f4f6),
+            sidebar_bg: Color::hex(0xeef2f7),
+            sidebar_row_active: Color::hex(0xd8e4f5),
+            sidebar_row_hover: Color::hex(0xe4ebf4),
+            user_bubble_bg: Color::hex(0xd7e4f6),
+            user_bubble_fg: Color::hex(0x18181b),
+            code_bg: Color::hex(0xf7f8fa),
+            code_header_bg: Color::hex(0xf2f4f7),
+            composer_bg: Color::hex(0xffffff),
+            composer_border: Color::hex(0xe2e5ec),
+            rate_track_bg: Color::hex(0xe2e5ec),
+            rate_fill_fg: Color::hex(0x374151),
             diff_add_bg: Color::hex(0xecfdf5),
             diff_add_fg: Color::hex(0x166534),
             diff_del_bg: Color::hex(0xfef2f2),

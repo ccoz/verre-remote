@@ -1,12 +1,12 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use cpui::{t, App, AppControl, Appearance, Bitmap, IconName, Options, Shortcut, Ui, Window};
+use cpui::{t, App, AppControl, Appearance, Bitmap, IconName, Options, Shortcut, Side, Ui, Window};
 use cpui_desktop::{SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 use cpui_notify::{Notification, Notifications};
 use verre_client::{AlertKind, ConnectionState, ThreadTimeline};
 use verre_proto::{
     rpc::{AppInfo, SearchHit},
-    AgentInfo, ConfigOption, Project, SlashCommand, ThreadStatus, ThreadSummary,
+    AgentInfo, ConfigOption, Project, RateLimit, SlashCommand, ThreadStatus, ThreadSummary,
 };
 
 use crate::{
@@ -16,8 +16,10 @@ use crate::{
     theme::{dark_theme, light_theme},
     ui::{
         composer::{show_composer, ComposerAction, ComposerState, ComposerView, PendingRecovery},
+        draw_agent_badge,
         drawer::{show_drawer, DrawerAction, DrawerState, DrawerTab},
         hosts_dialog::{show_hosts_dialog, HostsDialogAction, PairFormState, HOSTS_DIALOG_KEY},
+        is_quick_chat,
         settings_dialog::{
             show_settings_dialog, SettingsAction, SettingsState, SETTINGS_DIALOG_KEY,
         },
@@ -58,10 +60,12 @@ pub struct VerreRemoteApp {
     pub(crate) timelines: HashMap<String, ThreadTimeline>,
 
     // View state
-    pub(crate) selected_project: Option<String>,
+    pub(crate) sidebar_open: bool,
+    pub(crate) collapsed_projects: HashSet<String>,
     pub(crate) active_thread_id: Option<String>,
     pub(crate) creating_new_thread: bool,
     new_thread: NewThreadForm,
+    pub(crate) search_open: bool,
     pub(crate) search_query: String,
     pub(crate) search_hits: Option<Vec<SearchHit>>,
     pub(crate) show_archived: bool,
@@ -106,10 +110,12 @@ impl VerreRemoteApp {
             projects: Vec::new(),
             threads: Vec::new(),
             timelines: HashMap::new(),
-            selected_project: None,
+            sidebar_open: true,
+            collapsed_projects: HashSet::new(),
             active_thread_id: None,
             creating_new_thread: false,
             new_thread: NewThreadForm::default(),
+            search_open: false,
             search_query: String::new(),
             search_hits: None,
             show_archived: false,
@@ -150,7 +156,8 @@ impl VerreRemoteApp {
         self.threads.clear();
         self.timelines.clear();
         self.active_thread_id = None;
-        self.selected_project = None;
+        self.collapsed_projects.clear();
+        self.search_open = false;
         self.search_hits = None;
         self.creating_new_thread = false;
         self.new_thread = NewThreadForm::default();
@@ -432,9 +439,7 @@ impl VerreRemoteApp {
             }
         }
         if self.new_thread.cwd.is_empty() {
-            if let Some(sel) = &self.selected_project {
-                self.new_thread.cwd = sel.clone();
-            } else if let Some(proj) = self.projects.iter().find(|p| !p.hidden && p.exists) {
+            if let Some(proj) = self.projects.iter().find(|p| !p.hidden && p.exists) {
                 self.new_thread.cwd = proj.path.clone();
             }
         }
@@ -449,6 +454,13 @@ impl VerreRemoteApp {
             .then(|| self.new_thread.selected_options.clone());
         self.bridge
             .load_agent_options(self.new_thread.agent_id.clone(), cwd, selected, prepare);
+    }
+
+    fn quick_chat_dirs(&self) -> &[String] {
+        self.app_info
+            .as_ref()
+            .map(|i| i.quick_chat_dirs.as_slice())
+            .unwrap_or(&[])
     }
 
     fn current_cwd(&self) -> Option<String> {
@@ -498,23 +510,112 @@ impl VerreRemoteApp {
         ui.set_appearance(appearance);
     }
 
+    fn render_window_controls(ui: &mut Ui<'_>) {
+        if !cfg!(target_os = "windows") {
+            return;
+        }
+        ui.vertical_separator();
+        ui.row().gap(2).items_center().children(|ui| {
+            if ui
+                .button(t!("header-minimize-tooltip"))
+                .icon(IconName::Minus)
+                .icon_only()
+                .tooltip(t!("header-minimize-tooltip"))
+                .small()
+                .ghost()
+                .clicked()
+            {
+                ui.minimize_window();
+            }
+            let maximized = ui.window_maximized();
+            let max_label = if maximized {
+                t!("header-restore-window-tooltip").to_string()
+            } else {
+                t!("header-maximize-tooltip").to_string()
+            };
+            if ui
+                .button(&max_label)
+                .icon(if maximized {
+                    IconName::WindowRestore
+                } else {
+                    IconName::WindowMaximize
+                })
+                .icon_only()
+                .tooltip(&max_label)
+                .small()
+                .ghost()
+                .clicked()
+            {
+                ui.set_window_maximized(!maximized);
+            }
+            if ui
+                .button(t!("header-close-window-tooltip"))
+                .icon(IconName::Close)
+                .icon_only()
+                .tooltip(t!("header-close-window-tooltip"))
+                .small()
+                .ghost()
+                .clicked()
+            {
+                ui.request_close();
+            }
+        });
+    }
+
     fn show_header(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
+        let insets = ui.title_bar_insets();
+        let bar_h = insets.height.max(46.0);
         let active_summary = self.active_thread_id.as_deref().and_then(|id| {
             self.timelines
                 .get(id)
                 .map(|tl| tl.thread.clone())
                 .or_else(|| self.threads.iter().find(|t| t.id == id).cloned())
         });
+        let left_pad = if !self.sidebar_open && insets.left > 0.0 {
+            insets.left + 8.0
+        } else {
+            16.0
+        };
+        let connected = matches!(self.connection, ConnectionState::Connected { .. });
 
         ui.row()
             .w_fill()
-            .px(16)
-            .py(10)
+            .h(bar_h)
+            .pl(left_pad)
+            .pr(12)
             .gap(8)
             .items_center()
-            .bg(theme.surface)
+            .bg(theme.background)
+            .drag_window()
             .children(|ui| {
+                // Sidebar expand button when sidebar is collapsed
+                if !self.sidebar_open {
+                    if ui
+                        .button(t!("sidebar-expand-tooltip"))
+                        .icon(IconName::SidebarCollapsed)
+                        .icon_only()
+                        .tooltip(t!("sidebar-expand-tooltip"))
+                        .small()
+                        .ghost()
+                        .clicked()
+                    {
+                        self.sidebar_open = true;
+                    }
+                    if ui
+                        .button(t!("sidebar-new-chat"))
+                        .icon(IconName::Edit)
+                        .icon_only()
+                        .tooltip(t!("sidebar-new-chat"))
+                        .small()
+                        .ghost()
+                        .disabled(!connected)
+                        .clicked()
+                    {
+                        self.start_new_thread_flow(None);
+                    }
+                }
+
                 if self.creating_new_thread {
                     ui.icon(IconName::Plus).size(15);
                     ui.text(t!("header-new-conversation")).font_semibold();
@@ -541,134 +642,53 @@ impl VerreRemoteApp {
                         }
                         ui.spacer();
                     } else {
-                        ui.column().w_fill().gap(2).children(|ui| {
-                            ui.row().gap(6).items_center().children(|ui| {
-                                if thread.title.trim().is_empty() {
-                                    ui.text(t!("sidebar-untitled")).font_semibold().truncate();
-                                } else {
-                                    ui.text(&thread.title).font_semibold().truncate();
-                                }
-                                if thread.live {
-                                    ui.badge(t!("status-live")).success();
-                                }
-                                if thread.status != ThreadStatus::Idle {
-                                    let b = ui.badge(status_label(thread.status));
-                                    match thread.status {
-                                        ThreadStatus::AwaitingInput => {
-                                            b.warning();
-                                        }
-                                        ThreadStatus::Error => {
-                                            b.danger();
-                                        }
-                                        _ => {
-                                            b.primary();
-                                        }
-                                    }
-                                }
-                            });
-
-                            ui.row().gap(6).items_center().children(|ui| {
-                                ui.text(&thread.agent_id).text_sm().muted();
-                                if let Some(model) = &thread.model {
-                                    ui.text("·").text_sm().muted();
-                                    ui.text(model).text_sm().muted().mono();
-                                }
-                                if let Some(cwd) = &thread.cwd {
-                                    ui.text("·").text_sm().muted();
-                                    ui.text(short_path(cwd)).text_sm().muted();
-                                }
-                            });
-                        });
-
-                        if ui
-                            .button(t!("header-rename"))
-                            .icon(IconName::Edit)
-                            .icon_only()
-                            .tooltip(t!("header-rename-tooltip"))
-                            .small()
-                            .ghost()
-                            .clicked()
-                        {
-                            self.renaming_thread_id = Some(thread.id.clone());
-                            self.rename_draft = thread.title.clone();
-                        }
-
-                        let pin_label = if thread.pinned {
-                            t!("header-unpin").to_string()
-                        } else {
-                            t!("header-pin").to_string()
-                        };
-                        if ui
-                            .button(&pin_label)
-                            .icon(if thread.pinned {
-                                IconName::PinOff
+                        // Exact Verre breadcrumb: [Agent badge] [Project / 快速对话] › [Thread title]
+                        draw_agent_badge(ui, &thread.agent_id, 16.0);
+                        let context_label =
+                            if is_quick_chat(thread.cwd.as_deref(), self.quick_chat_dirs()) {
+                                t!("sidebar-quick-chats").to_string()
+                            } else if let Some(cwd) = thread.cwd.as_deref() {
+                                short_path(cwd).to_owned()
                             } else {
-                                IconName::Pin
-                            })
-                            .icon_only()
-                            .tooltip(&pin_label)
-                            .small()
-                            .ghost()
-                            .clicked()
-                        {
-                            self.bridge.update_thread(
-                                thread.id.clone(),
-                                None,
-                                None,
-                                Some(!thread.pinned),
-                            );
-                        }
+                                t!("sidebar-quick-chats").to_string()
+                            };
+                        ui.text(context_label).muted();
+                        ui.icon(IconName::ChevronRight)
+                            .size(13)
+                            .text_color(theme.muted_foreground);
 
-                        let archive_label = if thread.archived {
-                            t!("header-restore").to_string()
+                        if thread.title.trim().is_empty() {
+                            ui.text(t!("sidebar-untitled"))
+                                .font_medium()
+                                .truncate()
+                                .w_fill();
                         } else {
-                            t!("header-archive").to_string()
-                        };
-                        if ui
-                            .button(&archive_label)
-                            .icon(IconName::Archive)
-                            .icon_only()
-                            .tooltip(&archive_label)
-                            .small()
-                            .ghost()
-                            .clicked()
-                        {
-                            self.bridge.update_thread(
-                                thread.id.clone(),
-                                None,
-                                Some(!thread.archived),
-                                None,
-                            );
+                            ui.text(&thread.title).font_medium().truncate().w_fill();
                         }
 
-                        if thread.live
-                            && ui
-                                .button(t!("header-release"))
-                                .icon(IconName::Power)
-                                .small()
-                                .ghost()
-                                .clicked()
-                        {
-                            self.bridge.detach_thread(thread.id.clone(), false);
-                        }
-
-                        if let Some(fail_id) = thread.unseen_failure_id.clone() {
-                            if ui
-                                .button(t!("header-clear-error"))
-                                .small()
-                                .outline()
-                                .clicked()
-                            {
-                                self.bridge.acknowledge_failure(thread.id.clone(), fail_id);
+                        if thread.status != ThreadStatus::Idle {
+                            let b = ui.badge(status_label(thread.status));
+                            match thread.status {
+                                ThreadStatus::AwaitingInput => {
+                                    b.warning();
+                                }
+                                ThreadStatus::Error => {
+                                    b.danger();
+                                }
+                                _ => {
+                                    b.primary();
+                                }
                             }
                         }
                     }
 
-                    // Progressive-disclosure drawer triggers
+                    // Calm icon-only right actions matching Verre desktop: [Git] [Files] [•••]
                     if thread.cwd.is_some()
                         && ui
                             .button(t!("header-git"))
                             .icon(IconName::GitBranch)
+                            .icon_only()
+                            .tooltip(t!("drawer-tab-git"))
                             .small()
                             .ghost()
                             .clicked()
@@ -679,34 +699,112 @@ impl VerreRemoteApp {
                         && ui
                             .button(t!("header-files"))
                             .icon(IconName::FileCode)
+                            .icon_only()
+                            .tooltip(t!("drawer-tab-file"))
                             .small()
                             .ghost()
                             .clicked()
                     {
                         self.open_drawer_tab(DrawerTab::File);
                     }
-                    if ui
-                        .button(t!("header-raw"))
-                        .icon(IconName::Terminal)
+
+                    let more_btn = ui
+                        .button(t!("header-more-tooltip"))
+                        .icon(IconName::More)
+                        .icon_only()
+                        .tooltip(t!("header-more-tooltip"))
                         .small()
                         .ghost()
-                        .clicked()
-                    {
-                        self.open_drawer_tab(DrawerTab::Raw);
-                    }
+                        .response();
+                    ui.dropdown_menu(&more_btn)
+                        .side(Side::Bottom)
+                        .children(|ui| {
+                            if ui
+                                .menu_item(t!("header-rename"))
+                                .icon(IconName::Edit)
+                                .clicked()
+                            {
+                                self.renaming_thread_id = Some(thread.id.clone());
+                                self.rename_draft = thread.title.clone();
+                            }
+                            let pin_label = if thread.pinned {
+                                t!("header-unpin")
+                            } else {
+                                t!("header-pin")
+                            };
+                            if ui
+                                .menu_item(pin_label)
+                                .icon(if thread.pinned {
+                                    IconName::PinOff
+                                } else {
+                                    IconName::Pin
+                                })
+                                .clicked()
+                            {
+                                self.bridge.update_thread(
+                                    thread.id.clone(),
+                                    None,
+                                    None,
+                                    Some(!thread.pinned),
+                                );
+                            }
+                            let archive_label = if thread.archived {
+                                t!("header-restore")
+                            } else {
+                                t!("header-archive")
+                            };
+                            if ui
+                                .menu_item(archive_label)
+                                .icon(IconName::Archive)
+                                .clicked()
+                            {
+                                self.bridge.update_thread(
+                                    thread.id.clone(),
+                                    None,
+                                    Some(!thread.archived),
+                                    None,
+                                );
+                            }
+                            ui.menu_separator();
+                            if ui
+                                .menu_item(t!("drawer-tab-raw"))
+                                .icon(IconName::Terminal)
+                                .clicked()
+                            {
+                                self.open_drawer_tab(DrawerTab::Raw);
+                            }
+                            if thread.live
+                                && ui
+                                    .menu_item(t!("header-release"))
+                                    .icon(IconName::Power)
+                                    .clicked()
+                            {
+                                self.bridge.detach_thread(thread.id.clone(), false);
+                            }
+                            if let Some(fail_id) = thread.unseen_failure_id.clone() {
+                                if ui
+                                    .menu_item(t!("header-clear-error"))
+                                    .icon(IconName::Check)
+                                    .clicked()
+                                {
+                                    self.bridge.acknowledge_failure(thread.id.clone(), fail_id);
+                                }
+                            }
+                        });
                 } else {
-                    ui.text(t!("app-title")).font_semibold();
                     ui.spacer();
                     if ui
                         .button(t!("header-manage-hosts"))
                         .icon(IconName::Server)
                         .small()
-                        .outline()
+                        .ghost()
                         .clicked()
                     {
                         ui.open_dialog(HOSTS_DIALOG_KEY);
                     }
                 }
+
+                Self::render_window_controls(ui);
             });
     }
 
@@ -714,12 +812,11 @@ impl VerreRemoteApp {
         let theme = ui.theme();
         ui.column().fill().bg(theme.background).children(|ui| {
             self.show_header(ui);
-            ui.separator();
 
             // Connection banner if not connected
             match &self.connection {
                 ConnectionState::Reconnecting { attempt, reason } => {
-                    ui.row().w_fill().px(16).pt(10).children(|ui| {
+                    ui.row().w_fill().px(20).pt(6).children(|ui| {
                         ui.alert(t!(
                             "banner-reconnecting",
                             attempt = *attempt,
@@ -731,8 +828,8 @@ impl VerreRemoteApp {
                 ConnectionState::Unauthorized { message } => {
                     ui.row()
                         .w_fill()
-                        .px(16)
-                        .pt(10)
+                        .px(20)
+                        .pt(6)
                         .gap(8)
                         .items_center()
                         .children(|ui| {
@@ -752,7 +849,7 @@ impl VerreRemoteApp {
                 .as_ref()
                 .and_then(|i| i.index_error.as_deref())
             {
-                ui.row().w_fill().px(16).pt(8).children(|ui| {
+                ui.row().w_fill().px(20).pt(6).children(|ui| {
                     ui.alert(t!("banner-index-memory", error = err)).warning();
                 });
             }
@@ -815,15 +912,23 @@ impl VerreRemoteApp {
                                     self.bridge.read_workspace_file(cwd, path);
                                 }
                             }
+                            TimelineAction::OpenRawLog => {
+                                self.open_drawer_tab(DrawerTab::Raw);
+                            }
                         }
                     }
-
-                    ui.separator();
 
                     let agent = self
                         .agents
                         .iter()
                         .find(|a| a.id == timeline.thread.agent_id);
+                    let rate_limits: &[RateLimit] = if !timeline.usage.rate_limits.is_empty() {
+                        &timeline.usage.rate_limits
+                    } else if let Some(a) = agent {
+                        &a.rate_limits
+                    } else {
+                        &[]
+                    };
                     let connected = matches!(self.connection, ConnectionState::Connected { .. });
                     let comp_action = show_composer(
                         ui,
@@ -838,6 +943,7 @@ impl VerreRemoteApp {
                             needs_session_for_options: false,
                             commands: &timeline.commands,
                             queue: &timeline.queue,
+                            rate_limits,
                             has_cwd: timeline.thread.cwd.is_some(),
                         },
                     );
@@ -875,7 +981,7 @@ impl VerreRemoteApp {
                                     .disabled(!connected)
                                     .clicked()
                                 {
-                                    self.start_new_thread_flow();
+                                    self.start_new_thread_flow(None);
                                 }
                             });
                     });
@@ -904,83 +1010,69 @@ impl VerreRemoteApp {
             .collect();
 
         ui.scroll().fill().p(24).children(|ui| {
-            ui.column().w_fill().max_w(680).gap(16).children(|ui| {
-                ui.heading(t!("new-thread-heading"));
-                ui.text(t!("new-thread-desc")).text_sm().muted().w_fill();
+            ui.column().w_fill().items_center().children(|ui| {
+                ui.column().w_fill().max_w(760).gap(16).children(|ui| {
+                    ui.heading(t!("new-thread-heading"));
+                    ui.text(t!("new-thread-desc")).text_sm().muted().w_fill();
 
-                // Agent selector
-                ui.column().w_fill().gap(6).children(|ui| {
-                    ui.text(t!("new-thread-agent")).text_sm().font_medium();
-                    let agent_opts: Vec<(String, String)> = all_agents
-                        .iter()
-                        .map(|a| {
-                            let label = match &a.version {
-                                Some(v) => format!("{} ({v})", a.name),
-                                None => a.name.clone(),
-                            };
-                            (a.id.clone(), label)
-                        })
-                        .collect();
-                    if !agent_opts.is_empty()
-                        && ui
-                            .select(&mut self.new_thread.agent_id, &agent_opts)
-                            .w_fill()
-                            .changed()
-                    {
-                        self.new_thread.selected_options.clear();
-                        self.new_thread.options.clear();
-                        self.new_thread.commands.clear();
-                        self.request_new_thread_options(false);
-                    }
-                });
-
-                // Workspace selector
-                ui.column().w_fill().gap(6).children(|ui| {
-                    ui.text(t!("new-thread-workspace")).text_sm().font_medium();
-                    let mut proj_opts: Vec<(String, String)> = visible_projects
-                        .iter()
-                        .map(|p| (p.path.clone(), format!("{} — {}", p.name, p.path)))
-                        .collect();
-                    if proj_opts.is_empty() {
-                        proj_opts.push((String::new(), t!("new-thread-no-projects").to_string()));
-                    }
-                    if ui
-                        .select(&mut self.new_thread.cwd, &proj_opts)
-                        .w_fill()
-                        .changed()
-                    {
-                        self.request_new_thread_options(false);
-                    }
-                });
-
-                // Show active agent rate limits if reported
-                if let Some(agent) = self
-                    .agents
-                    .iter()
-                    .find(|a| a.id == self.new_thread.agent_id)
-                {
-                    if !agent.rate_limits.is_empty() {
-                        ui.flow().w_fill().gap(6).children(|ui| {
-                            for rl in &agent.rate_limits {
-                                let pct = rl.used_percent.round() as i64;
-                                ui.badge(t!(
-                                    "new-thread-rate-limit",
-                                    label = rl.label.as_str(),
-                                    percent = pct,
-                                ));
+                    ui.row().w_fill().gap(12).children(|ui| {
+                        // Agent selector
+                        ui.column().w_fill().gap(6).children(|ui| {
+                            ui.text(t!("new-thread-agent")).text_sm().font_medium();
+                            let agent_opts: Vec<(String, String)> = all_agents
+                                .iter()
+                                .map(|a| {
+                                    let label = match &a.version {
+                                        Some(v) => format!("{} ({v})", a.name),
+                                        None => a.name.clone(),
+                                    };
+                                    (a.id.clone(), label)
+                                })
+                                .collect();
+                            if !agent_opts.is_empty()
+                                && ui
+                                    .select(&mut self.new_thread.agent_id, &agent_opts)
+                                    .w_fill()
+                                    .changed()
+                            {
+                                self.new_thread.selected_options.clear();
+                                self.new_thread.options.clear();
+                                self.new_thread.commands.clear();
+                                self.request_new_thread_options(false);
                             }
                         });
-                    }
-                }
+
+                        // Workspace selector
+                        ui.column().w_fill().gap(6).children(|ui| {
+                            ui.text(t!("new-thread-workspace")).text_sm().font_medium();
+                            let mut proj_opts: Vec<(String, String)> = visible_projects
+                                .iter()
+                                .map(|p| (p.path.clone(), format!("{} — {}", p.name, p.path)))
+                                .collect();
+                            if proj_opts.is_empty() {
+                                proj_opts.push((
+                                    String::new(),
+                                    t!("new-thread-no-projects").to_string(),
+                                ));
+                            }
+                            if ui
+                                .select(&mut self.new_thread.cwd, &proj_opts)
+                                .w_fill()
+                                .changed()
+                            {
+                                self.request_new_thread_options(false);
+                            }
+                        });
+                    });
+                });
             });
         });
-
-        ui.separator();
 
         let agent = self
             .agents
             .iter()
             .find(|a| a.id == self.new_thread.agent_id);
+        let rate_limits: &[RateLimit] = agent.map(|a| a.rate_limits.as_slice()).unwrap_or(&[]);
         let connected = matches!(self.connection, ConnectionState::Connected { .. });
         let can_start =
             connected && !self.new_thread.agent_id.is_empty() && !self.new_thread.cwd.is_empty();
@@ -998,6 +1090,7 @@ impl VerreRemoteApp {
                 needs_session_for_options: self.new_thread.needs_session,
                 commands: &self.new_thread.commands,
                 queue: &[],
+                rate_limits,
                 has_cwd: !self.new_thread.cwd.is_empty(),
             },
         );
@@ -1114,10 +1207,13 @@ impl VerreRemoteApp {
         }
     }
 
-    fn start_new_thread_flow(&mut self) {
+    fn start_new_thread_flow(&mut self, project_path: Option<String>) {
         self.creating_new_thread = true;
         self.active_thread_id = None;
         self.composer.recovery = None;
+        if let Some(path) = project_path {
+            self.new_thread.cwd = path;
+        }
         self.ensure_new_thread_defaults();
         self.request_new_thread_options(false);
     }
@@ -1328,7 +1424,11 @@ impl App for VerreRemoteApp {
         if ui.shortcut_pressed(Shortcut::command('n'))
             && matches!(self.connection, ConnectionState::Connected { .. })
         {
-            self.start_new_thread_flow();
+            self.start_new_thread_flow(None);
+        }
+        if ui.shortcut_pressed(Shortcut::command('k')) {
+            self.sidebar_open = true;
+            self.search_open = true;
         }
         if ui.shortcut_pressed(Shortcut::command(',')) {
             self.bridge.load_remote_status();
@@ -1355,67 +1455,96 @@ impl App for VerreRemoteApp {
             }
         }
 
-        // Dynamic window title reflecting active host
         if let Some(host) = self.config_store.active_host() {
             ui.set_title(t!("app-title-host", host = host.name.as_str()));
         } else {
             ui.set_title(t!("app-title"));
         }
 
-        // Main 2-column / 3-column resizable shell
         let mut sidebar_width = self.config_store.config.sidebar_width;
         let mut drawer_width = self.config_store.config.drawer_width;
         let mut sidebar_action = None;
         let mut drawer_action = None;
 
-        ui.resizable(&mut sidebar_width)
-            .min(220)
-            .max(420)
-            .min_rest(420)
-            .first(|ui| {
-                let active_host = self.config_store.active_host().cloned();
-                sidebar_action = show_sidebar(
-                    ui,
-                    SidebarView {
-                        hosts: &self.config_store.config.hosts,
-                        active_host: active_host.as_ref(),
-                        connection: &self.connection,
-                        projects: &self.projects,
-                        selected_project: self.selected_project.as_deref(),
-                        threads: &self.threads,
-                        active_thread_id: self.active_thread_id.as_deref(),
-                        search_query: &mut self.search_query,
-                        search_hits: self.search_hits.as_deref(),
-                        show_archived: self.show_archived,
-                    },
-                );
-            })
-            .second(|ui| {
-                if self.drawer.open {
-                    let cwd = self.current_cwd();
-                    let tid = self.active_thread_id.clone();
-                    ui.resizable(&mut drawer_width)
-                        .size_second()
-                        .min(300)
-                        .max(680)
-                        .min_rest(360)
-                        .first(|ui| {
-                            self.show_center_pane(ui);
-                        })
-                        .second(|ui| {
-                            drawer_action =
-                                show_drawer(ui, &mut self.drawer, cwd.as_deref(), tid.as_deref());
-                        });
-                } else {
+        let quick_dirs = self.quick_chat_dirs().to_vec();
+
+        if self.sidebar_open {
+            ui.resizable(&mut sidebar_width)
+                .min(220)
+                .max(380)
+                .min_rest(420)
+                .first(|ui| {
+                    let active_host = self.config_store.active_host().cloned();
+                    sidebar_action = show_sidebar(
+                        ui,
+                        SidebarView {
+                            hosts: &self.config_store.config.hosts,
+                            active_host: active_host.as_ref(),
+                            connection: &self.connection,
+                            agents: &self.agents,
+                            projects: &self.projects,
+                            quick_chat_dirs: &quick_dirs,
+                            collapsed_projects: &self.collapsed_projects,
+                            threads: &self.threads,
+                            active_thread_id: self.active_thread_id.as_deref(),
+                            search_open: &mut self.search_open,
+                            search_query: &mut self.search_query,
+                            search_hits: self.search_hits.as_deref(),
+                            show_archived: self.show_archived,
+                        },
+                    );
+                })
+                .second(|ui| {
+                    if self.drawer.open {
+                        let cwd = self.current_cwd();
+                        let tid = self.active_thread_id.clone();
+                        ui.resizable(&mut drawer_width)
+                            .size_second()
+                            .min(300)
+                            .max(680)
+                            .min_rest(360)
+                            .first(|ui| {
+                                self.show_center_pane(ui);
+                            })
+                            .second(|ui| {
+                                drawer_action = show_drawer(
+                                    ui,
+                                    &mut self.drawer,
+                                    cwd.as_deref(),
+                                    tid.as_deref(),
+                                );
+                            });
+                    } else {
+                        self.show_center_pane(ui);
+                    }
+                });
+        } else if self.drawer.open {
+            let cwd = self.current_cwd();
+            let tid = self.active_thread_id.clone();
+            ui.resizable(&mut drawer_width)
+                .size_second()
+                .min(300)
+                .max(680)
+                .min_rest(360)
+                .first(|ui| {
                     self.show_center_pane(ui);
-                }
-            });
+                })
+                .second(|ui| {
+                    drawer_action =
+                        show_drawer(ui, &mut self.drawer, cwd.as_deref(), tid.as_deref());
+                });
+        } else {
+            self.show_center_pane(ui);
+        }
 
         self.config_store.config.sidebar_width = sidebar_width;
         self.config_store.config.drawer_width = drawer_width;
 
         if let Some(act) = sidebar_action {
             match act {
+                SidebarAction::CollapseSidebar => {
+                    self.sidebar_open = false;
+                }
                 SidebarAction::OpenHostsDialog => ui.open_dialog(HOSTS_DIALOG_KEY),
                 SidebarAction::OpenSettingsDialog => {
                     self.bridge.load_remote_status();
@@ -1432,11 +1561,8 @@ impl App for VerreRemoteApp {
                 SidebarAction::Refresh => {
                     self.bridge.refresh_all();
                 }
-                SidebarAction::NewThread => {
-                    self.start_new_thread_flow();
-                }
-                SidebarAction::SelectProject(proj) => {
-                    self.selected_project = proj;
+                SidebarAction::NewThread(proj) => {
+                    self.start_new_thread_flow(proj);
                 }
                 SidebarAction::SelectThread(tid) => {
                     self.creating_new_thread = false;
@@ -1453,6 +1579,11 @@ impl App for VerreRemoteApp {
                 }
                 SidebarAction::ToggleShowArchived => {
                     self.show_archived = !self.show_archived;
+                }
+                SidebarAction::ToggleProjectCollapsed(key) => {
+                    if !self.collapsed_projects.remove(&key) {
+                        self.collapsed_projects.insert(key);
+                    }
                 }
             }
         }
@@ -1562,6 +1693,17 @@ pub fn main_window_options() -> Options {
         .centered()
         .app_id("io.verre.remote")
         .themes(light_theme(), dark_theme());
+
+    // Frameless integrated titlebar matching native Verre desktop on Windows & macOS
+    #[cfg(target_os = "windows")]
+    {
+        opts = opts.decorations(false);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        opts = opts.integrated_title_bar(true);
+    }
+
     if let Ok(icon) = Bitmap::from_png(include_bytes!("../../../packaging/icons/128x128.png")) {
         opts = opts.icon(icon);
     }
@@ -1569,7 +1711,6 @@ pub fn main_window_options() -> Options {
 }
 
 fn tray_icon_bitmap() -> Bitmap {
-    // 24x24 crisp cobalt rounded-square monogram icon for the system tray.
     const SIZE: usize = 24;
     let mut rgba = vec![0u8; SIZE * SIZE * 4];
     for y in 0..SIZE {
@@ -1577,7 +1718,6 @@ fn tray_icon_bitmap() -> Bitmap {
             let inside = (2..SIZE - 2).contains(&x) && (2..SIZE - 2).contains(&y);
             if inside {
                 let idx = (y * SIZE + x) * 4;
-                // White "V" mark inside cobalt tile
                 let dx = (x as i32 - 12).abs();
                 let target_dx = ((17 - y as i32).max(0) * 6) / 11;
                 let is_v = (6..=17).contains(&y) && (dx - target_dx).abs() <= 1;

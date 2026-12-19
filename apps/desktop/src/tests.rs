@@ -18,13 +18,15 @@ use tokio::net::TcpListener;
 use verre_client::ConnectionState;
 use verre_proto::{
     rpc::{
-        AgentsResult, AppInfo, AuthSession, GitDiffResult, GitFileChange, GitStatusResult,
-        ProjectsResult, RpcRequest, RpcResponse, ThreadOpenResult, ThreadsListResult,
+        AgentsResult, AppInfo, AuthSession, FilePreviewContent, GitDiffResult, GitFileChange,
+        GitStatusResult, ProjectsResult, RpcRequest, RpcResponse, ThreadOpenResult,
+        ThreadRawResult, ThreadsListResult, WorkspaceFileResult,
     },
     AgentAuth, AgentCapabilities, AgentInfo, AgentKind, AuthState, ConfigCategory, ConfigChoice,
-    ConfigOption, ContentBlock, InteractionRequest, Item, ItemKind, PermissionOption,
-    PermissionOptionKind, Project, RequestBody, SlashCommand, ThreadSource, ThreadStatus,
-    ThreadSummary, ThreadUsage, PROTOCOL_VERSION,
+    ConfigOption, ContentBlock, InteractionRequest, Item, ItemKind, NoticeLevel, PermissionOption,
+    PermissionOptionKind, Project, RawDirection, RawEntry, RequestBody, SlashCommand, ThreadSource,
+    ThreadStatus, ThreadSummary, ThreadUsage, ToolCall, ToolContent, ToolKind, ToolStatus,
+    PROTOCOL_VERSION,
 };
 
 use crate::{
@@ -38,8 +40,12 @@ use crate::{
             is_danger_choice, partition_options, short_limit_label, show_composer,
             unrecognized_slash_command, ComposerAction, ComposerState, ComposerView,
         },
+        drawer::{wrap_wire_payload, DrawerTab},
         hosts_dialog::PairFormState,
-        timeline::anchored_offset_after_prepend,
+        timeline::{
+            anchored_offset_after_prepend, show_timeline, QuestionDrafts, TimelineAction,
+            TimelineScrollState,
+        },
     },
 };
 
@@ -630,12 +636,20 @@ async fn handle_mock_ws(mut socket: WebSocket, state: Arc<MockServerState>) {
                 root: Some("/workspace/demo".into()),
                 branch: Some("main".into()),
                 dirty: true,
-                files: vec![GitFileChange {
-                    path: "src/lib.rs".into(),
-                    status: "modified".into(),
-                    additions: Some(2),
-                    deletions: Some(1),
-                }],
+                files: vec![
+                    GitFileChange {
+                        path: "src/lib.rs".into(),
+                        status: "modified".into(),
+                        additions: Some(2),
+                        deletions: Some(1),
+                    },
+                    GitFileChange {
+                        path: "apps/android/app/src/main/java/dev/verre/remote/ui/components/VeryLongAndroidFileNameForTestingTruncation.kt".into(),
+                        status: "untracked".into(),
+                        additions: Some(369),
+                        deletions: Some(20),
+                    },
+                ],
             })
             .unwrap(),
             "workspace.gitDiff" => serde_json::to_value(GitDiffResult {
@@ -645,6 +659,32 @@ async fn handle_mock_ws(mut socket: WebSocket, state: Arc<MockServerState>) {
                 diff: Some("@@ -1,2 +1,3 @@\n-old\n+new\n+line".into()),
                 binary: false,
                 truncated: false,
+            })
+            .unwrap(),
+            "workspace.file" => serde_json::to_value(WorkspaceFileResult {
+                path: "src/lib.rs".into(),
+                resolved_path: "/workspace/demo/src/lib.rs".into(),
+                size_bytes: 128,
+                content: FilePreviewContent::Text {
+                    text: "pub fn very_long_function_name_for_horizontal_scroll_check(parameter_one: usize, parameter_two: usize) -> usize { parameter_one + parameter_two }".into(),
+                    language: Some("rust".into()),
+                    truncated: false,
+                },
+            })
+            .unwrap(),
+            "threads.raw" => serde_json::to_value(ThreadRawResult {
+                entries: vec![
+                    RawEntry {
+                        ts: 1_700_000_000_000,
+                        direction: RawDirection::Spawn,
+                        text: r#"{"args":["acp"],"cwd":"/root/work/code/verre-android/subpath/very/long/directory","env":{},"program":"/root/.local/bin/agy"}"#.into(),
+                    },
+                    RawEntry {
+                        ts: 1_700_000_001_000,
+                        direction: RawDirection::Received,
+                        text: r#"{"jsonrpc":"2.0","result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":true,"embeddedContext":true},"sessionCapabilities":{"resume":{},"close":{},"additionalDirectories":{},"fork":{}},"mcpCapabilities":{"http":true},"auth":{"logout":{}},"_meta":{"antigravity":{"tier":true,"autoReview":true,"turnUsage":true}}}},"id":1}"#.into(),
+                    },
+                ],
             })
             .unwrap(),
             _ => json!({}),
@@ -728,7 +768,7 @@ fn end_to_end_connect_open_thread_approve_and_view_git_diff() {
     }
     assert_eq!(mock_state.approved.lock().unwrap().as_slice(), &["req-1"]);
 
-    // Open Git drawer and verify branch + changed file render
+    // Open Git drawer and verify branch + changed files stay strictly within viewport bounds
     harness.click(Role::Button, "Git");
     for _ in 0..20 {
         std::thread::sleep(Duration::from_millis(30));
@@ -738,10 +778,329 @@ fn end_to_end_connect_open_thread_approve_and_view_git_diff() {
         }
     }
     assert!(harness.app.drawer.open);
+    assert_eq!(harness.app.drawer.active_tab(), DrawerTab::Git);
     assert!(harness
         .app
         .drawer
         .git_status
         .as_ref()
         .is_some_and(|r| r.is_ok()));
+
+    // Verify drawer right-edge controls are NOT clipped beyond the 1280px window width even with
+    // very long nested file paths
+    let close_rect = harness.get(Role::Button, "Close").rect();
+    assert!(
+        close_rect.x + close_rect.w <= 1280.0,
+        "drawer Close button clipped past right edge: {close_rect:?}"
+    );
+    let drawer_refresh = harness
+        .all(Role::Button)
+        .into_iter()
+        .filter(|e| e.name() == Some("Refresh"))
+        .map(|e| e.rect())
+        .max_by(|a, b| a.x.total_cmp(&b.x))
+        .expect("drawer Refresh button missing");
+    assert!(
+        drawer_refresh.x > 800.0 && drawer_refresh.x + drawer_refresh.w <= 1280.0,
+        "drawer Refresh button clipped past right edge: {drawer_refresh:?}"
+    );
+
+    // Clicking the active Git header icon again collapses the drawer
+    harness.click(Role::Button, "Git");
+    harness.frame();
+    assert!(!harness.app.drawer.open);
+
+    // Clicking Files header icon opens File tab, clicking again collapses it
+    harness.click(Role::Button, "Files");
+    harness.frame();
+    assert!(harness.app.drawer.open);
+    assert_eq!(harness.app.drawer.active_tab(), DrawerTab::File);
+    let file_close = harness.get(Role::Button, "Close").rect();
+    assert!(
+        file_close.x + file_close.w <= 1280.0,
+        "file drawer Close button clipped past right edge: {file_close:?}"
+    );
+    harness.click(Role::Button, "Files");
+    harness.frame();
+    assert!(!harness.app.drawer.open);
+
+    // Open Raw log tab with long unbroken JSON payload and confirm zero right-edge clipping
+    harness.click(Role::Button, "Git");
+    harness.frame();
+    harness.app.drawer.open_tab(DrawerTab::Raw);
+    harness.app.bridge.load_raw_log("claude:sess-1".into());
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(30));
+        harness.frame();
+        if harness.app.drawer.raw_entries.is_some() {
+            break;
+        }
+    }
+    let raw_close = harness.get(Role::Button, "Close").rect();
+    let raw_copy_all = harness.get(Role::Button, "Copy all").rect();
+    assert!(
+        raw_close.x + raw_close.w <= 1280.0,
+        "raw drawer Close button clipped past right edge: {raw_close:?}"
+    );
+    assert!(
+        raw_copy_all.x + raw_copy_all.w <= 1280.0,
+        "raw drawer Copy all button clipped past right edge: {raw_copy_all:?}"
+    );
+}
+
+#[test]
+fn wire_payload_wraps_long_unbroken_json_lines() {
+    let payload = r#"{"jsonrpc":"2.0","result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":true,"embeddedContext":true}}},"id":1}"#;
+    let wrapped = wrap_wire_payload(payload, 50);
+    assert!(wrapped.lines().count() >= 4);
+    for line in wrapped.lines() {
+        assert!(
+            line.chars().count() <= 50,
+            "wrapped line exceeded 50 chars: {line}"
+        );
+    }
+}
+
+#[test]
+fn timeline_worklog_expands_steps_and_surfaces_delegated_child_card() {
+    let _guard = LANG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    install_translations();
+    cpui::i18n::set_language("en-US");
+
+    let parent_thread = ThreadSummary {
+        id: "antigravity:parent-1".into(),
+        agent_id: "antigravity".into(),
+        native_id: "parent-1".into(),
+        title: "Audit Android repo".into(),
+        preview: None,
+        cwd: Some("/workspace/android".into()),
+        created_at: Some(1_700_000_000_000),
+        updated_at: 1_700_000_060_000,
+        source: ThreadSource::Verre,
+        origin: None,
+        status: ThreadStatus::Idle,
+        live: false,
+        resumable: true,
+        parent: None,
+        child_count: 1,
+        model: None,
+        archived: false,
+        pinned: false,
+        internal: false,
+        unseen_failure_id: None,
+    };
+    let child_thread = ThreadSummary {
+        id: "antigravity:child-1".into(),
+        agent_id: "antigravity".into(),
+        native_id: "child-1".into(),
+        title: "Android Code & Perf Auditor".into(),
+        preview: None,
+        cwd: Some("/workspace/android".into()),
+        created_at: Some(1_700_000_010_000),
+        updated_at: 1_700_000_050_000,
+        source: ThreadSource::Verre,
+        origin: None,
+        status: ThreadStatus::Idle,
+        live: false,
+        resumable: true,
+        parent: None,
+        child_count: 0,
+        model: None,
+        archived: false,
+        pinned: false,
+        internal: false,
+        unseen_failure_id: None,
+    };
+    let agents = vec![AgentInfo {
+        id: "antigravity".into(),
+        name: "Antigravity".into(),
+        kind: AgentKind::Acp,
+        installed: true,
+        version: Some("1.5.32".into()),
+        path: Some("/usr/local/bin/agy".into()),
+        auth: AgentAuth {
+            state: AuthState::Ok,
+            methods: vec![],
+            account: None,
+            provider: None,
+            endpoint: None,
+        },
+        capabilities: AgentCapabilities::default(),
+        error: None,
+        rate_limits: vec![],
+        rate_limits_updated_at: None,
+        rate_limits_source: None,
+        rate_limits_external: false,
+    }];
+
+    let mut timeline = verre_client::ThreadTimeline::from_open(ThreadOpenResult {
+        thread: parent_thread,
+        items: vec![
+            Item {
+                id: "s1".into(),
+                ordinal: 1,
+                ts: Some(1_700_000_001_000),
+                turn_id: Some("t1".into()),
+                kind: ItemKind::Reasoning {
+                    text: "Codebase audit required to identify performance bottlenecks".into(),
+                    streaming: false,
+                },
+            },
+            Item {
+                id: "s2".into(),
+                ordinal: 2,
+                ts: Some(1_700_000_002_000),
+                turn_id: Some("t1".into()),
+                kind: ItemKind::ToolCall(ToolCall {
+                    call_id: "c1".into(),
+                    title: "Ran inspect git history".into(),
+                    name: Some("run_command".into()),
+                    kind: ToolKind::Execute,
+                    status: ToolStatus::Completed,
+                    locations: vec![],
+                    content: vec![ToolContent::Text { text: "ok".into() }],
+                    input: None,
+                    output: None,
+                    child_thread_ids: vec![],
+                }),
+            },
+            Item {
+                id: "s3".into(),
+                ordinal: 3,
+                ts: Some(1_700_000_003_000),
+                turn_id: Some("t1".into()),
+                kind: ItemKind::ToolCall(ToolCall {
+                    call_id: "c2".into(),
+                    title: "Updated MainActivity.kt".into(),
+                    name: Some("edit_file".into()),
+                    kind: ToolKind::Edit,
+                    status: ToolStatus::Failed,
+                    locations: vec![],
+                    content: vec![ToolContent::Diff {
+                        path: "MainActivity.kt".into(),
+                        old_text: Some("a\nb\n".into()),
+                        new_text: Some("a\nc\nd\n".into()),
+                        unified: None,
+                    }],
+                    input: None,
+                    output: None,
+                    child_thread_ids: vec![],
+                }),
+            },
+            Item {
+                id: "s4".into(),
+                ordinal: 4,
+                ts: Some(1_700_000_004_000),
+                turn_id: Some("t1".into()),
+                kind: ItemKind::Notice {
+                    level: NoticeLevel::Info,
+                    text: "Message from Android Code & Perf Auditor (research)".into(),
+                    detail: None,
+                },
+            },
+            Item {
+                id: "del-1".into(),
+                ordinal: 5,
+                ts: Some(1_700_000_005_000),
+                turn_id: Some("t1".into()),
+                kind: ItemKind::ToolCall(ToolCall {
+                    call_id: "c3".into(),
+                    title: "Started Android Code & Perf Auditor".into(),
+                    name: Some("invoke_subagent".into()),
+                    kind: ToolKind::Other,
+                    status: ToolStatus::Completed,
+                    locations: vec![],
+                    content: vec![],
+                    input: None,
+                    output: None,
+                    child_thread_ids: vec!["antigravity:child-1".into()],
+                }),
+            },
+            Item {
+                id: "ans-1".into(),
+                ordinal: 6,
+                ts: Some(1_700_000_010_000),
+                turn_id: Some("t1".into()),
+                kind: ItemKind::AgentMessage {
+                    text: "Audit finished.".into(),
+                    streaming: false,
+                },
+            },
+        ],
+        has_more: false,
+        seq: 6,
+        options: vec![],
+        commands: vec![],
+        usage: ThreadUsage::default(),
+        queue: vec![],
+    });
+    // Keep clippy happy on mut binding if needed
+    timeline.has_more = false;
+
+    struct TimelineHarness {
+        timeline: verre_client::ThreadTimeline,
+        threads: Vec<ThreadSummary>,
+        agents: Vec<AgentInfo>,
+        drafts: QuestionDrafts,
+        scroll: TimelineScrollState,
+        last_action: Option<TimelineAction>,
+    }
+
+    impl cpui::App for TimelineHarness {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            if let Some(a) = show_timeline(
+                ui,
+                &self.timeline,
+                &self.threads,
+                &self.agents,
+                &mut self.drafts,
+                &mut self.scroll,
+            ) {
+                self.last_action = Some(a);
+            }
+        }
+    }
+
+    let mut drafts = QuestionDrafts::default();
+    drafts.expanded_step_groups.insert("s1".into());
+    let app = TimelineHarness {
+        timeline,
+        threads: vec![child_thread],
+        agents,
+        drafts,
+        scroll: TimelineScrollState::default(),
+        last_action: None,
+    };
+
+    let mut harness = Harness::with(Setup::new().size(900, 720), app);
+    harness.frame();
+
+    // Rich step summary + expanded child step labels + delegated child card should all render
+    let all_labels: Vec<String> = harness
+        .all(Role::Label)
+        .into_iter()
+        .filter_map(|e| e.name().map(ToOwned::to_owned))
+        .collect();
+    assert!(
+        all_labels
+            .iter()
+            .any(|l| l.contains("Ran inspect git history")),
+        "expected expanded command row, got: {all_labels:?}"
+    );
+    assert!(
+        all_labels
+            .iter()
+            .any(|l| l.contains("Delegated to Antigravity")),
+        "expected delegated child card label, got: {all_labels:?}"
+    );
+    assert!(
+        all_labels
+            .iter()
+            .any(|l| l.contains("Android Code & Perf Auditor")),
+        "expected child thread title on delegated card, got: {all_labels:?}"
+    );
+    assert!(
+        all_labels.iter().any(|l| l.contains("1 failed")),
+        "expected failure count in rich WorkLog summary, got: {all_labels:?}"
+    );
 }

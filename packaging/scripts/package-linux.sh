@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-VERSION="${1:-0.0.4}"
+VERSION="${1:-0.0.5}"
 DEB_ARCH="${2:-$(dpkg --print-architecture 2>/dev/null || uname -m)}"
 BIN_PATH="${3:-$ROOT_DIR/target/release/verre-remote}"
 OUT_DIR="$ROOT_DIR/dist"

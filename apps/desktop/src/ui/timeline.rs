@@ -3,15 +3,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use cpui::{t, IconName, ScrollMetrics, Ui};
 use verre_client::ThreadTimeline;
 use verre_proto::{
-    ContentBlock, InteractionRequest, Item, ItemKind, NoticeLevel, PermissionOptionKind,
-    PlanStatus, RequestBody, RequestResolution, StopReason, ToolCall, ToolContent, ToolKind,
-    ToolStatus,
+    AgentInfo, ContentBlock, InteractionRequest, Item, ItemKind, NoticeLevel, PermissionOptionKind,
+    PlanStatus, RequestBody, RequestResolution, StopReason, ThreadStatus, ThreadSummary, ToolCall,
+    ToolContent, ToolKind, ToolStatus,
 };
 
 use crate::{
     markdown::{render_markdown, render_unified_diff},
     theme::semantics,
-    ui::format_duration,
+    ui::{draw_agent_badge, draw_brain_icon, format_clock_time, format_duration},
 };
 
 #[derive(Default)]
@@ -20,6 +20,8 @@ pub struct QuestionDrafts {
     pub free_text: HashMap<String, BTreeMap<String, String>>,
     /// Tracks which grouped step-blocks are currently expanded (`first_item_id`).
     pub expanded_step_groups: HashSet<String>,
+    /// Tracks which individual reasoning/tool rows inside a step-group are expanded (`item_id`).
+    pub expanded_steps: HashSet<String>,
 }
 
 /// Distance from the top of the timeline (in logical px) at which older history automatically
@@ -117,8 +119,11 @@ pub enum TimelineAction {
 
 enum TimelineBlock<'a> {
     Single(&'a Item),
-    /// Consecutive Reasoning + ToolCall items folded into one calm Verre progress row
-    /// (e.g. `已执行 2 步 · 运行 1 条命令 >`), expandable on click.
+    /// A tool call that spawned one or more delegated child threads; stays top-level with its
+    /// Verre delegation card (`委派给 Antigravity ... 查看 →`) right beneath it.
+    DelegatedCall(&'a Item),
+    /// Consecutive Reasoning / ToolCall / Info Notice / folded preamble narration items folded
+    /// into one calm Verre WorkLog group with a left hairline guide when expanded.
     StepGroup(Vec<&'a Item>),
     /// AgentMessage paired with its immediately following TurnEnd metadata so the compact
     /// `[Copy] [Raw] 15s` footer sits directly beneath the answer, matching Verre desktop.
@@ -128,40 +133,126 @@ enum TimelineBlock<'a> {
     },
 }
 
-fn group_items(items: &[Item]) -> Vec<TimelineBlock<'_>> {
+/// Identifies intermediate agent narration superseded by later work in the same turn,
+/// mirroring native Verre's `foldedPreambleIds`.
+fn folded_preamble_ids(items: &[Item], running: bool) -> HashSet<&str> {
+    let mut folded = HashSet::new();
+    let mut spans: Vec<Vec<&Item>> = Vec::new();
+    let mut seen_turns: HashSet<&str> = HashSet::new();
+    let mut current: Vec<&Item> = Vec::new();
+
+    for item in items {
+        match &item.kind {
+            ItemKind::UserMessage { .. } => {
+                let opens_turn = match item.turn_id.as_deref() {
+                    Some(tid) => seen_turns.insert(tid),
+                    None => true,
+                };
+                if opens_turn && !current.is_empty() {
+                    spans.push(std::mem::take(&mut current));
+                }
+                current.push(item);
+            }
+            ItemKind::TurnEnd { .. } => {
+                current.push(item);
+                spans.push(std::mem::take(&mut current));
+            }
+            _ => current.push(item),
+        }
+    }
+    if !current.is_empty() {
+        spans.push(current);
+    }
+
+    let last_span_idx = spans.len().saturating_sub(1);
+    for (s_idx, span) in spans.iter().enumerate() {
+        if running
+            && s_idx == last_span_idx
+            && !span
+                .iter()
+                .any(|it| matches!(it.kind, ItemKind::TurnEnd { .. }))
+        {
+            continue;
+        }
+        let mut last_msg_idx: Option<usize> = None;
+        let mut last_work_idx: Option<usize> = None;
+        for (i, it) in span.iter().enumerate() {
+            match &it.kind {
+                ItemKind::AgentMessage { text, streaming }
+                    if *streaming || !text.trim().is_empty() =>
+                {
+                    last_msg_idx = Some(i);
+                }
+                ItemKind::Reasoning { .. } | ItemKind::ToolCall(_) => {
+                    last_work_idx = Some(i);
+                }
+                _ => {}
+            }
+        }
+        if let (Some(lw), Some(lm)) = (last_work_idx, last_msg_idx) {
+            for (i, it) in span.iter().enumerate() {
+                if let ItemKind::AgentMessage {
+                    streaming: false, ..
+                } = &it.kind
+                {
+                    if i < lw && i < lm {
+                        folded.insert(it.id.as_str());
+                    }
+                }
+            }
+        }
+    }
+    folded
+}
+
+fn is_foldable(item: &Item, preambles: &HashSet<&str>) -> bool {
+    match &item.kind {
+        ItemKind::Reasoning { .. } => true,
+        ItemKind::ToolCall(call) => call.child_thread_ids.is_empty(),
+        ItemKind::Notice {
+            level: NoticeLevel::Info,
+            ..
+        } => true,
+        ItemKind::AgentMessage { .. } => preambles.contains(item.id.as_str()),
+        _ => false,
+    }
+}
+
+fn group_items(items: &[Item], running: bool) -> Vec<TimelineBlock<'_>> {
+    let preambles = folded_preamble_ids(items, running);
     let mut blocks = Vec::new();
     let mut i = 0;
     while i < items.len() {
-        match &items[i].kind {
-            ItemKind::Reasoning { .. } | ItemKind::ToolCall(_) => {
-                let mut group = Vec::new();
-                while i < items.len()
-                    && matches!(
-                        items[i].kind,
-                        ItemKind::Reasoning { .. } | ItemKind::ToolCall(_)
-                    )
-                {
-                    group.push(&items[i]);
+        if is_foldable(&items[i], &preambles) {
+            let mut group = Vec::new();
+            while i < items.len() && is_foldable(&items[i], &preambles) {
+                group.push(&items[i]);
+                i += 1;
+            }
+            blocks.push(TimelineBlock::StepGroup(group));
+        } else {
+            match &items[i].kind {
+                ItemKind::ToolCall(call) if !call.child_thread_ids.is_empty() => {
+                    blocks.push(TimelineBlock::DelegatedCall(&items[i]));
                     i += 1;
                 }
-                blocks.push(TimelineBlock::StepGroup(group));
-            }
-            ItemKind::AgentMessage { .. } => {
-                let message = &items[i];
-                let turn_end = if i + 1 < items.len()
-                    && matches!(items[i + 1].kind, ItemKind::TurnEnd { .. })
-                {
-                    i += 2;
-                    Some(&items[i - 1])
-                } else {
+                ItemKind::AgentMessage { .. } => {
+                    let message = &items[i];
+                    let turn_end = if i + 1 < items.len()
+                        && matches!(items[i + 1].kind, ItemKind::TurnEnd { .. })
+                    {
+                        i += 2;
+                        Some(&items[i - 1])
+                    } else {
+                        i += 1;
+                        None
+                    };
+                    blocks.push(TimelineBlock::AgentTurn { message, turn_end });
+                }
+                _ => {
+                    blocks.push(TimelineBlock::Single(&items[i]));
                     i += 1;
-                    None
-                };
-                blocks.push(TimelineBlock::AgentTurn { message, turn_end });
-            }
-            _ => {
-                blocks.push(TimelineBlock::Single(&items[i]));
-                i += 1;
+                }
             }
         }
     }
@@ -171,6 +262,8 @@ fn group_items(items: &[Item]) -> Vec<TimelineBlock<'_>> {
 pub fn show_timeline(
     ui: &mut Ui<'_>,
     timeline: &ThreadTimeline,
+    threads: &[ThreadSummary],
+    agents: &[AgentInfo],
     drafts: &mut QuestionDrafts,
     scroll: &mut TimelineScrollState,
 ) -> Option<TimelineAction> {
@@ -194,7 +287,8 @@ pub fn show_timeline(
         && !scroll.loading_older
         && !scroll.away_from_bottom;
 
-    let blocks = group_items(&timeline.items);
+    let is_running = timeline.thread.status == ThreadStatus::Running;
+    let blocks = group_items(&timeline.items, is_running);
 
     let scroll_resp = ui.key(("timeline-scroll", &timeline.thread.id), |ui| {
         let mut scroller = ui.scroll().fill().px(24).py(20);
@@ -255,6 +349,15 @@ pub fn show_timeline(
                                 ui.key(("steps", &group_key), |ui| {
                                     if let Some(a) =
                                         render_step_group(ui, &group_key, &steps, drafts)
+                                    {
+                                        action = Some(a);
+                                    }
+                                });
+                            }
+                            TimelineBlock::DelegatedCall(item) => {
+                                ui.key(("delegated", &item.id), |ui| {
+                                    if let Some(a) =
+                                        render_delegated_call(ui, item, threads, agents, drafts)
                                     {
                                         action = Some(a);
                                     }
@@ -397,6 +500,47 @@ pub fn show_timeline(
     action
 }
 
+fn tool_diff_counts(content: &[ToolContent]) -> (usize, usize) {
+    let mut additions = 0usize;
+    let mut deletions = 0usize;
+    for block in content {
+        if let ToolContent::Diff {
+            unified,
+            old_text,
+            new_text,
+            ..
+        } = block
+        {
+            if let Some(diff) = unified {
+                for line in diff.lines() {
+                    if line.starts_with('+') && !line.starts_with("+++") {
+                        additions += 1;
+                    } else if line.starts_with('-') && !line.starts_with("---") {
+                        deletions += 1;
+                    }
+                }
+            } else {
+                if let Some(old) = old_text {
+                    deletions += old.lines().count();
+                }
+                if let Some(new) = new_text {
+                    additions += new.lines().count();
+                }
+            }
+        }
+    }
+    (additions, deletions)
+}
+
+fn first_line_preview(text: &str) -> String {
+    let trimmed = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    trimmed.replace('\t', " ")
+}
+
 fn render_step_group(
     ui: &mut Ui<'_>,
     group_key: &str,
@@ -405,68 +549,134 @@ fn render_step_group(
 ) -> Option<TimelineAction> {
     let mut action = None;
     let theme = ui.theme();
+    let sem = semantics(&theme);
     let expanded = drafts.expanded_step_groups.contains(group_key);
 
+    let mut step_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut read_count = 0usize;
+    let mut edit_count = 0usize;
     let mut cmd_count = 0usize;
+    let mut diff_add = 0usize;
+    let mut diff_del = 0usize;
     let mut any_running = false;
+
     for item in steps {
         match &item.kind {
             ItemKind::Reasoning { streaming, .. } => {
+                step_count += 1;
                 if *streaming {
                     any_running = true;
                 }
             }
             ItemKind::ToolCall(call) => {
-                if matches!(call.kind, ToolKind::Execute) {
-                    cmd_count += 1;
+                step_count += 1;
+                match call.kind {
+                    ToolKind::Read => read_count += 1,
+                    ToolKind::Edit | ToolKind::Delete | ToolKind::Move => {
+                        edit_count += 1;
+                        let (a, d) = tool_diff_counts(&call.content);
+                        diff_add += a;
+                        diff_del += d;
+                    }
+                    ToolKind::Execute => cmd_count += 1,
+                    _ => {}
                 }
-                if matches!(call.status, ToolStatus::Pending | ToolStatus::InProgress) {
-                    any_running = true;
+                match call.status {
+                    ToolStatus::Pending | ToolStatus::InProgress => any_running = true,
+                    ToolStatus::Failed => failed_count += 1,
+                    _ => {}
                 }
             }
             _ => {}
         }
     }
+    let display_steps = step_count.max(steps.len());
 
-    let summary_text = if any_running {
-        t!("timeline-steps-running", steps = steps.len()).to_string()
-    } else if cmd_count > 0 {
-        t!(
-            "timeline-steps-with-cmds",
-            steps = steps.len(),
-            cmds = cmd_count,
-        )
-        .to_string()
-    } else {
-        t!("timeline-steps-summary", steps = steps.len()).to_string()
-    };
-
-    ui.column().w_fill().gap(6).children(|ui| {
+    ui.column().w_fill().gap(4).children(|ui| {
         let (_, row_resp) = ui
             .row()
             .w_fill()
-            .py(6)
+            .py(5)
             .px(4)
             .gap(8)
             .items_center()
-            .rounded_md()
+            .rounded(6)
             .hover(|s| s.bg(theme.muted))
             .children_with_response(|ui| {
                 if any_running {
                     ui.spinner().size(14);
                 } else {
-                    ui.icon(IconName::Layers)
-                        .size(15)
-                        .text_color(theme.muted_foreground);
+                    let layers_color = if failed_count > 0 {
+                        theme.danger
+                    } else {
+                        theme.muted_foreground
+                    };
+                    ui.icon(IconName::Layers).size(15).text_color(layers_color);
                 }
-                ui.text(&summary_text).muted().w_fill();
+
+                // Native Verre rich summary strip:
+                // `已执行 94 步 · 失败 1 次 · 读取 39 个文件 · 修改 17 个文件 (+946 -866) · 运行 10 条命令`
+                ui.flow().w_fill().gap(5).items_center().children(|ui| {
+                    let head = if any_running {
+                        t!("timeline-steps-running", steps = display_steps).to_string()
+                    } else {
+                        t!("timeline-steps-summary", steps = display_steps).to_string()
+                    };
+                    ui.text(head).text_sm().muted();
+
+                    if failed_count > 0 {
+                        ui.text("·").text_sm().muted();
+                        ui.text(t!("timeline-steps-failed", count = failed_count))
+                            .text_sm()
+                            .text_color(theme.danger)
+                            .font_medium();
+                    }
+                    if read_count > 0 {
+                        ui.text("·").text_sm().muted();
+                        ui.text(t!("timeline-steps-reads", count = read_count))
+                            .text_sm()
+                            .muted();
+                    }
+                    if edit_count > 0 {
+                        ui.text("·").text_sm().muted();
+                        ui.text(t!("timeline-steps-edits", count = edit_count))
+                            .text_sm()
+                            .muted();
+                        if diff_add > 0 || diff_del > 0 {
+                            ui.row().gap(3).items_center().children(|ui| {
+                                ui.text("(").text_sm().muted();
+                                if diff_add > 0 {
+                                    ui.text(format!("+{diff_add}"))
+                                        .text_sm()
+                                        .mono()
+                                        .text_color(sem.diff_add_fg);
+                                }
+                                if diff_del > 0 {
+                                    ui.text(format!("-{diff_del}"))
+                                        .text_sm()
+                                        .mono()
+                                        .text_color(sem.diff_del_fg);
+                                }
+                                ui.text(")").text_sm().muted();
+                            });
+                        }
+                    }
+                    if cmd_count > 0 {
+                        ui.text("·").text_sm().muted();
+                        ui.text(t!("timeline-steps-cmds", count = cmd_count))
+                            .text_sm()
+                            .muted();
+                    }
+                });
+
                 ui.icon(if expanded {
                     IconName::ChevronDown
                 } else {
                     IconName::ChevronRight
                 })
-                .size(14)
-                .text_color(theme.muted_foreground);
+                .size(13)
+                .text_color(theme.muted_foreground.alpha(0.75));
             });
 
         if row_resp.clicked() {
@@ -478,33 +688,202 @@ fn render_step_group(
         }
 
         if expanded {
-            ui.column().w_fill().pl(14).gap(8).children(|ui| {
-                for item in steps {
-                    ui.key(&item.id, |ui| match &item.kind {
-                        ItemKind::Reasoning { text, streaming } => {
-                            let label = if *streaming {
-                                t!("timeline-thinking").to_string()
-                            } else {
-                                t!("timeline-reasoning", chars = text.chars().count()).to_string()
-                            };
-                            ui.collapsible(label).default_open(false).children(|ui| {
-                                ui.column()
+            // Left vertical hairline guide directly beneath the Layers icon (matches native Verre)
+            ui.row().w_fill().pl(10).gap(10).children(|ui| {
+                ui.column().w(1).h_fill().bg(theme.border).children(|_| {});
+                ui.column().w_fill().gap(2).children(|ui| {
+                    for item in steps {
+                        ui.key(&item.id, |ui| match &item.kind {
+                            ItemKind::Reasoning { text, streaming } => {
+                                render_reasoning_row(ui, item, text, *streaming, drafts);
+                            }
+                            ItemKind::ToolCall(call) => {
+                                if let Some(a) = render_worklog_tool_row(ui, item, call, drafts) {
+                                    action = Some(a);
+                                }
+                            }
+                            ItemKind::AgentMessage { text, .. } => {
+                                ui.column().w_fill().px(6).py(4).muted().children(|ui| {
+                                    render_markdown(ui, text);
+                                });
+                            }
+                            ItemKind::Notice { text, .. } => {
+                                ui.row()
                                     .w_fill()
-                                    .p(10)
-                                    .bg(theme.muted)
-                                    .rounded_md()
+                                    .px(6)
+                                    .py(4)
+                                    .gap(8)
+                                    .items_center()
                                     .children(|ui| {
-                                        ui.text(text).text_sm().muted().w_fill().selectable();
+                                        ui.icon(IconName::Info).size(14).text_color(theme.accent);
+                                        ui.text(text).text_sm().muted().truncate().w_fill();
+                                        if let Some(ts) = item.ts {
+                                            ui.text(format_clock_time(ts))
+                                                .text_sm()
+                                                .mono()
+                                                .text_color(theme.muted_foreground.alpha(0.6));
+                                        }
                                     });
-                            });
-                        }
-                        ItemKind::ToolCall(call) => {
-                            if let Some(a) = render_tool_call(ui, call) {
-                                action = Some(a);
+                            }
+                            _ => {}
+                        });
+                    }
+                });
+            });
+        }
+    });
+
+    action
+}
+
+fn render_reasoning_row(
+    ui: &mut Ui<'_>,
+    item: &Item,
+    text: &str,
+    streaming: bool,
+    drafts: &mut QuestionDrafts,
+) {
+    let theme = ui.theme();
+    let expanded = drafts.expanded_steps.contains(&item.id);
+    let preview = first_line_preview(text);
+
+    ui.column().w_fill().gap(4).children(|ui| {
+        let (_, resp) = ui
+            .row()
+            .w_fill()
+            .px(6)
+            .py(4)
+            .gap(8)
+            .items_center()
+            .rounded(6)
+            .hover(|s| s.bg(theme.muted))
+            .children_with_response(|ui| {
+                if streaming {
+                    ui.spinner().size(13);
+                } else {
+                    draw_brain_icon(ui, 15.0, theme.muted_foreground);
+                }
+                ui.text(t!("timeline-thinking-label"))
+                    .text_sm()
+                    .font_medium()
+                    .text_color(theme.foreground.alpha(0.82));
+                if !preview.is_empty() {
+                    ui.text(&preview).text_sm().muted().truncate().w_fill();
+                } else {
+                    ui.spacer();
+                }
+                if let Some(ts) = item.ts {
+                    ui.text(format_clock_time(ts))
+                        .text_sm()
+                        .mono()
+                        .text_color(theme.muted_foreground.alpha(0.58));
+                }
+                ui.icon(if expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size(12)
+                .text_color(theme.muted_foreground.alpha(0.65));
+            });
+
+        if resp.clicked() {
+            if expanded {
+                drafts.expanded_steps.remove(&item.id);
+            } else {
+                drafts.expanded_steps.insert(item.id.clone());
+            }
+        }
+
+        if expanded {
+            ui.column().w_fill().pl(24).pr(6).pb(6).children(|ui| {
+                ui.column()
+                    .w_fill()
+                    .p(10)
+                    .bg(theme.muted)
+                    .rounded(8)
+                    .children(|ui| {
+                        ui.text(text).text_sm().muted().w_fill().selectable();
+                    });
+            });
+        }
+    });
+}
+
+fn render_delegated_call(
+    ui: &mut Ui<'_>,
+    item: &Item,
+    threads: &[ThreadSummary],
+    agents: &[AgentInfo],
+    drafts: &mut QuestionDrafts,
+) -> Option<TimelineAction> {
+    let mut action = None;
+    let theme = ui.theme();
+    let ItemKind::ToolCall(call) = &item.kind else {
+        return None;
+    };
+
+    ui.column().w_fill().gap(6).children(|ui| {
+        if let Some(a) = render_worklog_tool_row(ui, item, call, drafts) {
+            action = Some(a);
+        }
+
+        for child_id in &call.child_thread_ids {
+            ui.key(child_id, |ui| {
+                let child = threads.iter().find(|t| t.id == *child_id);
+                let agent_id = child
+                    .map(|t| t.agent_id.as_str())
+                    .or_else(|| child_id.split(':').next())
+                    .unwrap_or("agent");
+                let agent_name = agents
+                    .iter()
+                    .find(|a| a.id == agent_id)
+                    .map(|a| a.name.as_str())
+                    .unwrap_or(agent_id);
+                let child_title = child
+                    .map(|t| t.title.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(call.title.as_str());
+                let status = child.map(|t| t.status);
+
+                let (_, card_resp) = ui
+                    .row()
+                    .w_fill()
+                    .ml(20)
+                    .px(12)
+                    .py(8)
+                    .gap(8)
+                    .items_center()
+                    .bg(theme.surface)
+                    .border(1.0, theme.border)
+                    .rounded(10)
+                    .hover(|s| s.bg(theme.muted))
+                    .children_with_response(|ui| {
+                        draw_agent_badge(ui, agent_id, 16.0);
+                        ui.text(t!("timeline-delegated-to", agent = agent_name))
+                            .text_sm()
+                            .font_medium();
+                        ui.text(child_title).text_sm().muted().truncate().w_fill();
+                        match status {
+                            Some(ThreadStatus::Running) => {
+                                ui.spinner().size(13);
+                            }
+                            Some(ThreadStatus::Error) => {
+                                ui.icon(IconName::Alert).size(14).text_color(theme.danger);
+                            }
+                            Some(ThreadStatus::AwaitingInput) => {
+                                ui.icon(IconName::Warning)
+                                    .size(14)
+                                    .text_color(theme.warning);
+                            }
+                            _ => {
+                                ui.icon(IconName::Check).size(14).text_color(theme.success);
                             }
                         }
-                        _ => {}
+                        ui.text(t!("timeline-view-child")).text_sm().muted();
                     });
+                if card_resp.clicked() {
+                    action = Some(TimelineAction::OpenChildThread(child_id.clone()));
                 }
             });
         }
@@ -730,148 +1109,232 @@ fn render_single_item(
     action
 }
 
-fn render_tool_call(ui: &mut Ui<'_>, call: &ToolCall) -> Option<TimelineAction> {
+fn render_worklog_tool_row(
+    ui: &mut Ui<'_>,
+    item: &Item,
+    call: &ToolCall,
+    drafts: &mut QuestionDrafts,
+) -> Option<TimelineAction> {
     let mut action = None;
     let theme = ui.theme();
-    let status_tag = match call.status {
-        ToolStatus::Pending => "pending",
-        ToolStatus::InProgress => "running",
-        ToolStatus::Completed => "done",
-        ToolStatus::Failed => "failed",
-        ToolStatus::Cancelled => "cancelled",
-    };
-    let raw_label = match &call.name {
-        Some(name) if !call.title.is_empty() && call.title != *name => {
-            format!("[{status_tag}] {name}: {}", call.title)
-        }
-        Some(name) => format!("[{status_tag}] {name}"),
-        None => format!("[{status_tag}] {}", call.title),
-    };
-    // Keep tool summary single-line and bounded so long bash commands never overflow horizontally
-    let label = if raw_label.chars().count() > 86 {
-        let mut s: String = raw_label.chars().take(85).collect();
-        s.push('…');
-        s
+    let sem = semantics(&theme);
+    let expanded = drafts.expanded_steps.contains(&item.id);
+    let running = matches!(call.status, ToolStatus::Pending | ToolStatus::InProgress);
+    let failed = matches!(call.status, ToolStatus::Failed);
+    let expandable = !call.content.is_empty()
+        || !call.locations.is_empty()
+        || call.input.is_some()
+        || call.output.is_some();
+
+    let title = if !call.title.trim().is_empty() {
+        call.title.trim()
     } else {
-        raw_label
+        call.name.as_deref().unwrap_or("Tool call")
+    };
+    let (diff_add, diff_del) = tool_diff_counts(&call.content);
+    let icon_color = if failed {
+        theme.danger
+    } else {
+        theme.muted_foreground
+    };
+    let label_color = if failed {
+        theme.danger
+    } else {
+        theme.foreground.alpha(0.78)
     };
 
-    ui.collapsible(label).default_open(false).children(|ui| {
-        ui.column()
+    ui.column().w_fill().gap(4).children(|ui| {
+        let (_, resp) = ui
+            .row()
             .w_fill()
-            .p(10)
+            .px(6)
+            .py(4)
             .gap(8)
-            .bg(theme.muted)
-            .rounded_md()
-            .children(|ui| {
-                if !call.locations.is_empty() {
-                    ui.flow().w_fill().gap(6).children(|ui| {
-                        for (idx, loc) in call.locations.iter().enumerate() {
-                            ui.key(idx, |ui| {
-                                let text = match loc.line {
-                                    Some(line) => format!("{}:{line}", loc.path),
-                                    None => loc.path.clone(),
-                                };
-                                if ui
-                                    .button(text)
-                                    .icon(IconName::FileCode)
-                                    .small()
-                                    .outline()
-                                    .clicked()
-                                {
-                                    action = Some(TimelineAction::PreviewFile(loc.path.clone()));
-                                }
-                            });
+            .items_center()
+            .rounded(6)
+            .hover(|s| s.bg(theme.muted))
+            .children_with_response(|ui| {
+                if running {
+                    ui.spinner().size(13);
+                } else if matches!(call.kind, ToolKind::Think) {
+                    draw_brain_icon(ui, 15.0, icon_color);
+                } else {
+                    let icon = match call.kind {
+                        ToolKind::Read => IconName::FileText,
+                        ToolKind::Edit => IconName::FileDiff,
+                        ToolKind::Delete => IconName::Trash,
+                        ToolKind::Move => IconName::Folder,
+                        ToolKind::Search => IconName::Search,
+                        ToolKind::Execute => IconName::Terminal,
+                        ToolKind::Fetch => IconName::Globe,
+                        ToolKind::Agent => IconName::Cpu,
+                        ToolKind::Think | ToolKind::Mcp | ToolKind::Other => IconName::Wrench,
+                    };
+                    ui.icon(icon).size(14).text_color(icon_color);
+                }
+
+                ui.text(title)
+                    .text_sm()
+                    .text_color(label_color)
+                    .truncate()
+                    .w_fill();
+
+                if diff_add > 0 || diff_del > 0 {
+                    ui.row().gap(3).items_center().children(|ui| {
+                        if diff_add > 0 {
+                            ui.text(format!("+{diff_add}"))
+                                .text_sm()
+                                .mono()
+                                .text_color(sem.diff_add_fg);
+                        }
+                        if diff_del > 0 {
+                            ui.text(format!("-{diff_del}"))
+                                .text_sm()
+                                .mono()
+                                .text_color(sem.diff_del_fg);
                         }
                     });
                 }
 
-                for (idx, content) in call.content.iter().enumerate() {
-                    ui.key(idx, |ui| match content {
-                        ToolContent::Text { text } => {
-                            ui.text(text).mono().text_sm().w_fill().selectable();
-                        }
-                        ToolContent::Terminal {
-                            command,
-                            output,
-                            exit_code,
-                            ..
-                        } => {
-                            if let Some(cmd) = command {
-                                ui.text(format!("$ {cmd}"))
-                                    .mono()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .w_fill();
-                            }
-                            if !output.is_empty() {
-                                ui.scroll().w_fill().max_h(220).both_axes().children(|ui| {
-                                    ui.text(output).mono().text_sm().selectable();
-                                });
-                            }
-                            if let Some(code) = exit_code {
-                                ui.text(format!("exit {code}")).text_sm().muted().mono();
-                            }
-                        }
-                        ToolContent::Diff {
-                            path,
-                            unified,
-                            old_text,
-                            new_text,
-                        } => {
-                            ui.text(path).mono().text_sm().font_semibold();
-                            if let Some(diff) = unified {
-                                render_unified_diff(ui, diff);
-                            } else {
-                                if let Some(old) = old_text {
-                                    ui.text(format!("- {old}")).mono().text_sm().muted();
-                                }
-                                if let Some(new) = new_text {
-                                    ui.text(format!("+ {new}")).mono().text_sm();
-                                }
-                            }
-                        }
-                        ToolContent::Image { mime_type, .. } => {
-                            ui.badge(format!("Tool image ({mime_type})"));
-                        }
-                    });
+                if let Some(ts) = item.ts {
+                    ui.text(format_clock_time(ts))
+                        .text_sm()
+                        .mono()
+                        .text_color(theme.muted_foreground.alpha(0.58));
                 }
 
-                if call.content.is_empty() {
-                    if let Some(input) = &call.input {
-                        if let Ok(pretty) = serde_json::to_string_pretty(input) {
-                            ui.text("Input").text_sm().muted();
-                            ui.text(pretty).mono().text_sm().selectable().w_fill();
-                        }
-                    }
-                    if let Some(output) = &call.output {
-                        if let Ok(pretty) = serde_json::to_string_pretty(output) {
-                            ui.text("Output").text_sm().muted();
-                            ui.text(pretty).mono().text_sm().selectable().w_fill();
-                        }
-                    }
-                }
-
-                if !call.child_thread_ids.is_empty() {
-                    ui.row().w_fill().gap(6).items_center().children(|ui| {
-                        ui.text(t!("timeline-child-sessions")).text_sm().muted();
-                        for child_id in &call.child_thread_ids {
-                            ui.key(child_id, |ui| {
-                                if ui
-                                    .button(child_id)
-                                    .icon(IconName::Link)
-                                    .small()
-                                    .outline()
-                                    .clicked()
-                                {
-                                    action =
-                                        Some(TimelineAction::OpenChildThread(child_id.clone()));
-                                }
-                            });
-                        }
-                    });
+                if expandable {
+                    ui.icon(if expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .size(12)
+                    .text_color(theme.muted_foreground.alpha(0.65));
                 }
             });
+
+        if expandable && resp.clicked() {
+            if expanded {
+                drafts.expanded_steps.remove(&item.id);
+            } else {
+                drafts.expanded_steps.insert(item.id.clone());
+            }
+        }
+
+        if expanded && expandable {
+            ui.column().w_fill().pl(24).pr(6).pb(6).children(|ui| {
+                ui.column()
+                    .w_fill()
+                    .p(10)
+                    .gap(8)
+                    .bg(theme.muted)
+                    .rounded(8)
+                    .children(|ui| {
+                        if !call.locations.is_empty() {
+                            ui.flow().w_fill().gap(6).children(|ui| {
+                                for (idx, loc) in call.locations.iter().enumerate() {
+                                    ui.key(idx, |ui| {
+                                        let text = match loc.line {
+                                            Some(line) => format!("{}:{line}", loc.path),
+                                            None => loc.path.clone(),
+                                        };
+                                        if ui
+                                            .button(text)
+                                            .icon(IconName::FileCode)
+                                            .small()
+                                            .outline()
+                                            .clicked()
+                                        {
+                                            action =
+                                                Some(TimelineAction::PreviewFile(loc.path.clone()));
+                                        }
+                                    });
+                                }
+                            });
+                        }
+
+                        for (idx, content) in call.content.iter().enumerate() {
+                            ui.key(idx, |ui| match content {
+                                ToolContent::Text { text } => {
+                                    ui.scroll().w_fill().max_h(220).both_axes().children(|ui| {
+                                        ui.text(text).mono().text_sm().selectable();
+                                    });
+                                }
+                                ToolContent::Terminal {
+                                    command,
+                                    output,
+                                    exit_code,
+                                    ..
+                                } => {
+                                    if let Some(cmd) = command {
+                                        ui.text(format!("$ {cmd}"))
+                                            .mono()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .w_fill()
+                                            .selectable();
+                                    }
+                                    if !output.is_empty() {
+                                        ui.scroll().w_fill().max_h(220).both_axes().children(
+                                            |ui| {
+                                                ui.text(output).mono().text_sm().selectable();
+                                            },
+                                        );
+                                    }
+                                    if let Some(code) = exit_code {
+                                        ui.text(format!("exit {code}")).text_sm().muted().mono();
+                                    }
+                                }
+                                ToolContent::Diff {
+                                    path,
+                                    unified,
+                                    old_text,
+                                    new_text,
+                                } => {
+                                    ui.text(path).mono().text_sm().font_semibold().truncate();
+                                    if let Some(diff) = unified {
+                                        ui.scroll().w_fill().max_h(260).both_axes().children(
+                                            |ui| {
+                                                render_unified_diff(ui, diff);
+                                            },
+                                        );
+                                    } else {
+                                        if let Some(old) = old_text {
+                                            ui.text(format!("- {old}")).mono().text_sm().muted();
+                                        }
+                                        if let Some(new) = new_text {
+                                            ui.text(format!("+ {new}")).mono().text_sm();
+                                        }
+                                    }
+                                }
+                                ToolContent::Image { mime_type, .. } => {
+                                    ui.badge(format!("Tool image ({mime_type})"));
+                                }
+                            });
+                        }
+
+                        if call.content.is_empty() {
+                            if let Some(input) = &call.input {
+                                if let Ok(pretty) = serde_json::to_string_pretty(input) {
+                                    ui.text("Input").text_sm().muted();
+                                    ui.scroll().w_fill().max_h(180).both_axes().children(|ui| {
+                                        ui.text(pretty).mono().text_sm().selectable();
+                                    });
+                                }
+                            }
+                            if let Some(output) = &call.output {
+                                if let Ok(pretty) = serde_json::to_string_pretty(output) {
+                                    ui.text("Output").text_sm().muted();
+                                    ui.scroll().w_fill().max_h(180).both_axes().children(|ui| {
+                                        ui.text(pretty).mono().text_sm().selectable();
+                                    });
+                                }
+                            }
+                        }
+                    });
+            });
+        }
     });
 
     action

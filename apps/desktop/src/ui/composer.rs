@@ -12,6 +12,7 @@ use verre_proto::{
 };
 
 use crate::theme::{semantics, SemanticColors};
+use crate::ui::draw_brain_icon;
 
 const COMPOSER_FILE_DIALOG_KEY: &str = "composer-attach-files";
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -1257,100 +1258,6 @@ fn render_option_picker(
     });
 
     chosen
-}
-
-/// Lucide-style symmetric brain outline for the thinking-level control (matches native Verre).
-fn draw_brain_icon(ui: &mut Ui<'_>, size: f32, color: Color) {
-    ui.canvas(size, size).paint(move |p| {
-        let (w, h) = p.size();
-        let sx = w / 24.0;
-        let sy = h / 24.0;
-        let pt = |x: f32, y: f32| (x * sx, y * sy);
-        let style = StrokeStyle::new((1.65 * sx).max(1.2))
-            .cap(LineCap::Round)
-            .join(LineJoin::Round);
-
-        // Center fissure
-        let mut center = Path::new();
-        let (x0, y0) = pt(12.0, 5.0);
-        let (x1, y1) = pt(12.0, 19.0);
-        center.move_to(x0, y0).line_to(x1, y1);
-        p.stroke_path(&center, style, color);
-
-        // Left hemisphere
-        let mut left = Path::new();
-        left.move_to(12.0 * sx, 5.5 * sy)
-            .cubic_to(12.0 * sx, 3.0 * sy, 7.5 * sx, 3.0 * sy, 7.2 * sx, 6.0 * sy)
-            .cubic_to(4.2 * sx, 6.2 * sy, 3.2 * sx, 9.8 * sy, 5.2 * sx, 12.0 * sy)
-            .cubic_to(
-                3.0 * sx,
-                14.0 * sy,
-                4.4 * sx,
-                17.8 * sy,
-                7.4 * sx,
-                17.8 * sy,
-            )
-            .cubic_to(
-                7.8 * sx,
-                20.6 * sy,
-                12.0 * sx,
-                20.8 * sy,
-                12.0 * sx,
-                18.4 * sy,
-            );
-        p.stroke_path(&left, style, color);
-
-        // Right hemisphere (mirrored)
-        let mut right = Path::new();
-        right
-            .move_to(12.0 * sx, 5.5 * sy)
-            .cubic_to(
-                12.0 * sx,
-                3.0 * sy,
-                16.5 * sx,
-                3.0 * sy,
-                16.8 * sx,
-                6.0 * sy,
-            )
-            .cubic_to(
-                19.8 * sx,
-                6.2 * sy,
-                20.8 * sx,
-                9.8 * sy,
-                18.8 * sx,
-                12.0 * sy,
-            )
-            .cubic_to(
-                21.0 * sx,
-                14.0 * sy,
-                19.6 * sx,
-                17.8 * sy,
-                16.6 * sx,
-                17.8 * sy,
-            )
-            .cubic_to(
-                16.2 * sx,
-                20.6 * sy,
-                12.0 * sx,
-                20.8 * sy,
-                12.0 * sx,
-                18.4 * sy,
-            );
-        p.stroke_path(&right, style, color);
-
-        // Inner sulci curves
-        let mut creases = Path::new();
-        creases
-            .move_to(7.8 * sx, 9.2 * sy)
-            .quad_to(9.5 * sx, 9.5 * sy, 9.8 * sx, 11.2 * sy)
-            .move_to(16.2 * sx, 9.2 * sy)
-            .quad_to(14.5 * sx, 9.5 * sy, 14.2 * sx, 11.2 * sy)
-            .move_to(7.6 * sx, 14.6 * sy)
-            .quad_to(9.4 * sx, 14.4 * sy, 9.8 * sx, 13.0 * sy)
-            .move_to(16.4 * sx, 14.6 * sy)
-            .quad_to(14.6 * sx, 14.4 * sy, 14.2 * sx, 13.0 * sy);
-        p.stroke_path(&creases, style, color);
-    });
 }
 
 /// Lucide-style struck-through shield for danger/bypass modes (e.g. Turbo).

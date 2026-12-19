@@ -31,7 +31,13 @@ use crate::{
     app::VerreRemoteApp,
     hosts::{ConfigStore, HostProfile},
     i18n::{install_translations, translations, LanguagePref},
-    ui::{composer::unrecognized_slash_command, hosts_dialog::PairFormState, ordered_options},
+    ui::{
+        composer::{
+            is_danger_choice, partition_options, short_limit_label, unrecognized_slash_command,
+        },
+        hosts_dialog::PairFormState,
+        timeline::anchored_offset_after_prepend,
+    },
 };
 
 static LANG_LOCK: Mutex<()> = Mutex::new(());
@@ -98,6 +104,13 @@ fn pair_form_extracts_code_from_pair_url() {
 
 #[test]
 fn option_slots_keep_fixed_verre_order() {
+    let choice = |v: &str| ConfigChoice {
+        value: v.into(),
+        name: v.into(),
+        description: None,
+        group: None,
+        danger: false,
+    };
     let opts = vec![
         ConfigOption {
             id: "mode".into(),
@@ -105,7 +118,7 @@ fn option_slots_keep_fixed_verre_order() {
             description: None,
             category: ConfigCategory::Mode,
             current_value: "ask".into(),
-            choices: vec![],
+            choices: vec![choice("ask")],
         },
         ConfigOption {
             id: "other".into(),
@@ -113,7 +126,7 @@ fn option_slots_keep_fixed_verre_order() {
             description: None,
             category: ConfigCategory::Other,
             current_value: "x".into(),
-            choices: vec![],
+            choices: vec![choice("x")],
         },
         ConfigOption {
             id: "model".into(),
@@ -121,7 +134,7 @@ fn option_slots_keep_fixed_verre_order() {
             description: None,
             category: ConfigCategory::Model,
             current_value: "sonnet".into(),
-            choices: vec![],
+            choices: vec![choice("sonnet")],
         },
         ConfigOption {
             id: "think".into(),
@@ -129,14 +142,14 @@ fn option_slots_keep_fixed_verre_order() {
             description: None,
             category: ConfigCategory::ThoughtLevel,
             current_value: "medium".into(),
-            choices: vec![],
+            choices: vec![choice("medium")],
         },
     ];
-    let ordered: Vec<&str> = ordered_options(&opts)
-        .iter()
-        .map(|o| o.id.as_str())
-        .collect();
-    assert_eq!(ordered, vec!["model", "think", "mode", "other"]);
+    let (primary, extra) = partition_options(&opts, None);
+    let ordered: Vec<&str> = primary.iter().map(|o| o.id.as_str()).collect();
+    let overflow: Vec<&str> = extra.iter().map(|o| o.id.as_str()).collect();
+    assert_eq!(ordered, vec!["model", "think", "mode"]);
+    assert_eq!(overflow, vec!["other"]);
 }
 
 #[test]
@@ -166,6 +179,70 @@ fn slash_command_detection_flags_unknown_and_accepts_known() {
         Some("unknown")
     );
     assert_eq!(unrecognized_slash_command("hello /world", &cmds), None);
+}
+
+#[test]
+fn danger_mode_and_short_rate_limit_labels_match_verre() {
+    let mode_opt = ConfigOption {
+        id: "mode".into(),
+        name: "Mode".into(),
+        description: None,
+        category: ConfigCategory::Mode,
+        current_value: "turbo".into(),
+        choices: vec![
+            ConfigChoice {
+                value: "ask".into(),
+                name: "Ask".into(),
+                description: None,
+                group: None,
+                danger: false,
+            },
+            ConfigChoice {
+                value: "turbo".into(),
+                name: "Turbo".into(),
+                description: None,
+                group: None,
+                danger: false,
+            },
+        ],
+    };
+    assert!(!is_danger_choice(&mode_opt, &mode_opt.choices[0]));
+    assert!(is_danger_choice(&mode_opt, &mode_opt.choices[1]));
+
+    let siblings = ["Gemini Models (7d)", "Gemini Models (5h)"];
+    assert_eq!(
+        short_limit_label("Gemini Models (7d)", &siblings),
+        "Gemini 7d"
+    );
+    assert_eq!(
+        short_limit_label("Gemini Models (5h)", &siblings),
+        "Gemini 5h"
+    );
+    assert_eq!(short_limit_label("codex (5h)", &["codex (5h)"]), "5h");
+    assert_eq!(short_limit_label("weekly", &["weekly"]), "7d");
+}
+
+#[test]
+fn scroll_anchoring_preserves_viewport_position_on_prepend() {
+    // User scrolled up near the top (offset=120, extent=2000). 2800px of older items prepend
+    // above the viewport (new extent=4800, max_offset=4100). Anchor shifts offset to 2920
+    // so the previously visible top message stays at the exact same pixel.
+    assert_eq!(
+        anchored_offset_after_prepend(120.0, 2000.0, 4800.0, 4100.0),
+        Some(2920.0)
+    );
+    // Short initial page (offset=0, extent=400) expands to extent=2400 (max_offset=1700):
+    // clamped cleanly to max_offset so newest messages stay visible at the bottom while older
+    // history becomes scrollable above.
+    assert_eq!(
+        anchored_offset_after_prepend(0.0, 400.0, 2400.0, 1700.0),
+        Some(1700.0)
+    );
+    // No content growth -> no offset adjustment.
+    assert_eq!(
+        anchored_offset_after_prepend(120.0, 2000.0, 2000.0, 1300.0),
+        None
+    );
 }
 
 #[test]

@@ -98,6 +98,10 @@ new-thread-rate-limit = { $label }：已使用 { $percent }%
 
 # 时间线
 timeline-load-earlier = 加载更早消息
+timeline-loading-earlier = 正在加载更早消息…
+timeline-load-earlier-failed = 加载更早消息失败：{ $error }
+timeline-retry-earlier = 重试
+timeline-jump-latest = 回到最新
 timeline-empty-title = 暂无消息
 timeline-empty-desc = 在下方输入内容以继续远程主机上的该会话。
 timeline-copied-response = 已复制回复内容
@@ -135,6 +139,12 @@ composer-placeholder-queue = 加入下一轮排队消息…
 composer-placeholder-default = 给 { $agent } 发消息…
 composer-placeholder-generic = 给远程 Agent 发消息…
 composer-load-options = 加载选项
+composer-add-tooltip = 添加附件或引用
+composer-mention-file = 引用文件
+composer-slash-command = 斜杠命令
+composer-more-options = 更多选项
+composer-reset-default = 恢复默认
+composer-no-images = { $agent } 不支持图片输入
 composer-paste-image = 粘贴图片
 composer-paste-image-tooltip = 从剪贴板附加图片
 composer-attached-image = 已附加剪贴板图片

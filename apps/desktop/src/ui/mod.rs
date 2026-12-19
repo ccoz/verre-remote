@@ -6,21 +6,7 @@ pub mod sidebar;
 pub mod timeline;
 
 use cpui::{Color, Rect, Ui};
-use verre_proto::{ConfigCategory, ConfigOption, ThreadStatus};
-
-/// Fixed capability slot ordering across all agents (`model -> thinking -> mode -> other`),
-/// following Verre's capability-driven design rule.
-pub fn ordered_options(options: &[ConfigOption]) -> Vec<&ConfigOption> {
-    let rank = |cat: ConfigCategory| match cat {
-        ConfigCategory::Model => 0,
-        ConfigCategory::ThoughtLevel => 1,
-        ConfigCategory::Mode => 2,
-        ConfigCategory::Other => 3,
-    };
-    let mut list: Vec<&ConfigOption> = options.iter().collect();
-    list.sort_by_key(|opt| rank(opt.category));
-    list
-}
+use verre_proto::ThreadStatus;
 
 /// Relative time string localized for Chinese and English (e.g. `1天`, `2小时`, `6m`).
 pub fn format_relative_time(ts_ms: i64, now_ms: i64) -> String {

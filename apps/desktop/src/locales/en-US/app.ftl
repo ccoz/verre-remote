@@ -98,6 +98,10 @@ new-thread-rate-limit = { $label }: { $percent }% used
 
 # Timeline
 timeline-load-earlier = Load earlier messages
+timeline-loading-earlier = Loading earlier messages…
+timeline-load-earlier-failed = Could not load earlier messages: { $error }
+timeline-retry-earlier = Retry
+timeline-jump-latest = Jump to latest
 timeline-empty-title = No messages yet
 timeline-empty-desc = Send a prompt below to continue this session on the remote host.
 timeline-copied-response = Copied response
@@ -135,6 +139,12 @@ composer-placeholder-queue = Queue next message…
 composer-placeholder-default = Message { $agent }…
 composer-placeholder-generic = Message the remote agent…
 composer-load-options = Load options
+composer-add-tooltip = Add attachment or reference
+composer-mention-file = Mention file
+composer-slash-command = Slash command
+composer-more-options = More options
+composer-reset-default = Reset to default
+composer-no-images = { $agent } does not accept image input
 composer-paste-image = Paste image
 composer-paste-image-tooltip = Attach image from clipboard
 composer-attached-image = Attached clipboard image

@@ -1,13 +1,15 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use base64::Engine;
-use cpui::{t, IconName, Key, Rect, Shortcut, Ui};
+use cpui::{
+    t, Color, IconName, Key, LineCap, LineJoin, Path, Rect, Shortcut, Side, StrokeStyle, Ui,
+};
 use verre_proto::{
-    AgentInfo, ConfigOption, ContentBlock, MentionTarget, QueuedMessage, RateLimit, SlashCommand,
-    ThreadStatus,
+    AgentInfo, ConfigCategory, ConfigChoice, ConfigOption, ContentBlock, MentionTarget,
+    QueuedMessage, RateLimit, SlashCommand, ThreadStatus,
 };
 
-use crate::{theme::semantics, ui::ordered_options};
+use crate::theme::{semantics, SemanticColors};
 
 #[derive(Debug, Clone)]
 pub struct ImageAttachment {
@@ -101,6 +103,367 @@ pub struct ComposerView<'a> {
     pub has_cwd: bool,
 }
 
+const DANGER_TERMS: &[&str] = &[
+    "bypass",
+    "yolo",
+    "danger",
+    "full-access",
+    "full_access",
+    "full access",
+    "unrestricted",
+    "autonomous",
+    "dontask",
+    "dont-ask",
+    "skip-permissions",
+    "skip_permissions",
+    "trust-all",
+    "allow-all",
+    "turbo",
+];
+
+/// Mirrors native Verre's `isDangerChoice` so modes that relax safeguards (e.g. Turbo, Bypass,
+/// Full Access) always surface the amber warning shield consistently across agents.
+pub fn is_danger_choice(option: &ConfigOption, choice: &ConfigChoice) -> bool {
+    if choice.danger {
+        return true;
+    }
+    let key = format!("{} {}", option.id, option.name).to_ascii_lowercase();
+    let governs = option.category == ConfigCategory::Mode
+        || [
+            "mode",
+            "perm",
+            "approval",
+            "sandbox",
+            "autopilot",
+            "trust",
+            "safety",
+            "policy",
+        ]
+        .iter()
+        .any(|kw| key.contains(kw));
+    if !governs {
+        return false;
+    }
+    let val = choice.value.trim().to_ascii_lowercase();
+    let name = choice.name.trim().to_ascii_lowercase();
+    if key.contains("approval") && val == "never" {
+        return true;
+    }
+    if key.contains("autopilot")
+        && [val.as_str(), name.as_str()]
+            .iter()
+            .any(|t| matches!(*t, "on" | "true" | "enabled" | "always"))
+    {
+        return true;
+    }
+    DANGER_TERMS
+        .iter()
+        .any(|term| val.contains(term) || name.contains(term))
+}
+
+fn readable_choice_label(choice: &ConfigChoice) -> String {
+    let raw = choice.name.as_str();
+    if raw != choice.value
+        || raw.is_empty()
+        || !raw.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return raw.to_owned();
+    }
+    let mut words = String::with_capacity(raw.len() + 4);
+    let mut prev_lower_or_digit = false;
+    for ch in raw.chars() {
+        if ch == '_' || ch == '-' {
+            if !words.ends_with(' ') {
+                words.push(' ');
+            }
+            prev_lower_or_digit = false;
+        } else if ch.is_ascii_uppercase() && prev_lower_or_digit {
+            words.push(' ');
+            words.push(ch.to_ascii_lowercase());
+            prev_lower_or_digit = true;
+        } else {
+            words.push(ch.to_ascii_lowercase());
+            prev_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        }
+    }
+    let mut chars = words.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => raw.to_owned(),
+    }
+}
+
+struct PreparedChoice<'a> {
+    choice: &'a ConfigChoice,
+    label: String,
+    section: String,
+    danger: bool,
+}
+
+fn prepare_choices(option: &ConfigOption) -> Vec<PreparedChoice<'_>> {
+    let suffixed = option.choices.len() > 1
+        && option
+            .choices
+            .iter()
+            .all(|c| c.group.is_none() && c.name.contains(" · "));
+    option
+        .choices
+        .iter()
+        .map(|choice| {
+            let danger = is_danger_choice(option, choice);
+            if let Some(group) = &choice.group {
+                PreparedChoice {
+                    choice,
+                    label: readable_choice_label(choice),
+                    section: group.clone(),
+                    danger,
+                }
+            } else if suffixed {
+                if let Some((head, tail)) = choice.name.rsplit_once(" · ") {
+                    PreparedChoice {
+                        choice,
+                        label: head.to_owned(),
+                        section: tail.to_owned(),
+                        danger,
+                    }
+                } else {
+                    PreparedChoice {
+                        choice,
+                        label: readable_choice_label(choice),
+                        section: String::new(),
+                        danger,
+                    }
+                }
+            } else {
+                PreparedChoice {
+                    choice,
+                    label: readable_choice_label(choice),
+                    section: String::new(),
+                    danger,
+                }
+            }
+        })
+        .collect()
+}
+
+/// Orders composer options into Verre's fixed canonical primary slots:
+/// `model -> thought_level -> primary mode -> approvalPolicy -> active danger`.
+/// Remaining selectable options go into the overflow menu.
+pub fn partition_options<'a>(
+    options: &'a [ConfigOption],
+    overrides: Option<&BTreeMap<String, String>>,
+) -> (Vec<&'a ConfigOption>, Vec<&'a ConfigOption>) {
+    let selectable: Vec<&ConfigOption> = options.iter().filter(|o| !o.choices.is_empty()).collect();
+    let mut primary = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut push = |opt: Option<&'a ConfigOption>| {
+        if let Some(opt) = opt {
+            if seen.insert(opt.id.as_str()) {
+                primary.push(opt);
+            }
+        }
+    };
+
+    let modes: Vec<&ConfigOption> = selectable
+        .iter()
+        .copied()
+        .filter(|o| o.category == ConfigCategory::Mode)
+        .collect();
+    let primary_mode = modes
+        .iter()
+        .copied()
+        .find(|o| {
+            let id = o.id.to_ascii_lowercase();
+            id.contains("permission") || id.contains("sandbox")
+        })
+        .or_else(|| modes.first().copied());
+    let approval_mode = modes
+        .iter()
+        .copied()
+        .find(|o| o.id == "approvalPolicy" && primary_mode.is_none_or(|pm| pm.id != o.id));
+
+    push(
+        selectable
+            .iter()
+            .copied()
+            .find(|o| o.category == ConfigCategory::Model),
+    );
+    push(
+        selectable
+            .iter()
+            .copied()
+            .find(|o| o.category == ConfigCategory::ThoughtLevel),
+    );
+    push(primary_mode);
+    push(approval_mode);
+
+    for opt in &selectable {
+        let current_val = overrides
+            .and_then(|m| m.get(&opt.id))
+            .map(String::as_str)
+            .unwrap_or(opt.current_value.as_str());
+        if opt
+            .choices
+            .iter()
+            .any(|c| c.value == current_val && is_danger_choice(opt, c))
+        {
+            push(Some(*opt));
+        }
+    }
+
+    let mut extra: Vec<&ConfigOption> = selectable
+        .iter()
+        .copied()
+        .filter(|o| !seen.contains(o.id.as_str()))
+        .collect();
+    extra.sort_by_key(|o| {
+        if o.category == ConfigCategory::Mode {
+            0
+        } else {
+            1
+        }
+    });
+
+    (primary, extra)
+}
+
+/// Shortens rate-limit labels the same way native Verre's `shortLimitLabel` does:
+/// `"Gemini Models (7d)"` -> `"Gemini 7d"`, `"codex (5h)"` -> `"5h"`, `"weekly"` -> `"7d"`.
+pub fn short_limit_label(label: &str, siblings: &[&str]) -> String {
+    let parts = short_parts(label);
+    let Some(group) = parts.group else {
+        return parts.window;
+    };
+    let clash = siblings
+        .iter()
+        .any(|&other| other != label && short_parts(other).short == parts.short);
+    if clash {
+        format!("{group} {}", parts.window)
+    } else {
+        parts.short
+    }
+}
+
+struct ShortParts {
+    window: String,
+    group: Option<String>,
+    short: String,
+}
+
+fn short_parts(label: &str) -> ShortParts {
+    let trimmed = label.trim();
+    if let Some(open) = trimmed.rfind('(') {
+        if trimmed.ends_with(')') && open > 0 {
+            let group = trimmed[..open].trim();
+            let inner = trimmed[open + 1..trimmed.len() - 1].trim();
+            let window = short_window(inner);
+            if !group.is_empty() {
+                let short = if group.contains(char::is_whitespace) {
+                    let first = group.split_whitespace().next().unwrap_or(group);
+                    format!("{first} {window}")
+                } else {
+                    window.clone()
+                };
+                return ShortParts {
+                    window,
+                    group: Some(group.to_owned()),
+                    short,
+                };
+            }
+        }
+    }
+    let window = short_window(trimmed);
+    ShortParts {
+        short: window.clone(),
+        window,
+        group: None,
+    }
+}
+
+fn short_window(inner: &str) -> String {
+    let lower = inner.trim().to_ascii_lowercase();
+    if lower == "weekly" {
+        return "7d".into();
+    }
+    if lower == "daily" {
+        return "1d".into();
+    }
+    let normalized = lower.replace(['_', '-'], " ");
+    let mut parts = normalized.split_whitespace();
+    if let Some(first) = parts.next() {
+        let rest: Vec<&str> = parts.collect();
+        if let Some(num) = parse_word_or_number(first) {
+            if let Some(&unit) = rest.first() {
+                let suffix = match unit {
+                    "m" | "min" | "mins" | "minute" | "minutes" => Some('m'),
+                    "h" | "hr" | "hrs" | "hour" | "hours" => Some('h'),
+                    "d" | "day" | "days" => Some('d'),
+                    "w" | "wk" | "wks" | "week" | "weeks" => Some('w'),
+                    _ => None,
+                };
+                if let Some(s) = suffix {
+                    if rest.len() > 1 {
+                        return format!("{num}{s} {}", rest[1..].join(" "));
+                    }
+                    return format!("{num}{s}");
+                }
+            }
+        }
+        // Compact forms like "5h", "7d", "5hours"
+        let digits: String = first.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() && rest.is_empty() {
+            let unit = &first[digits.len()..];
+            let suffix = match unit {
+                "m" | "min" | "mins" | "minute" | "minutes" => Some('m'),
+                "h" | "hr" | "hrs" | "hour" | "hours" => Some('h'),
+                "d" | "day" | "days" => Some('d'),
+                "w" | "wk" | "wks" | "week" | "weeks" => Some('w'),
+                _ => None,
+            };
+            if let Some(s) = suffix {
+                return format!("{digits}{s}");
+            }
+        }
+    }
+    inner.trim().to_owned()
+}
+
+fn parse_word_or_number(s: &str) -> Option<u32> {
+    match s {
+        "one" => Some(1),
+        "two" => Some(2),
+        "three" => Some(3),
+        "four" => Some(4),
+        "five" => Some(5),
+        "six" => Some(6),
+        "seven" => Some(7),
+        "eight" => Some(8),
+        "nine" => Some(9),
+        "ten" => Some(10),
+        "twelve" => Some(12),
+        other => other.parse::<u32>().ok(),
+    }
+}
+
+/// The two most constrained rate-limit windows, preserved in the order reported by the agent.
+fn headline_limits(limits: &[RateLimit]) -> Vec<&RateLimit> {
+    if limits.len() <= 2 {
+        return limits.iter().collect();
+    }
+    let mut ranked: Vec<(usize, f64)> = limits
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (i, l.used_percent))
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut keep: Vec<usize> = ranked.into_iter().take(2).map(|(i, _)| i).collect();
+    keep.sort_unstable();
+    keep.into_iter().map(|i| &limits[i]).collect()
+}
+
 pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<ComposerAction> {
     let mut action = None;
     let theme = ui.theme();
@@ -108,17 +471,18 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
     let is_running = view.status == Some(ThreadStatus::Running);
     let can_steer = view.agent.is_some_and(|a| a.capabilities.mid_turn_input);
     let can_attach_image = view.agent.is_some_and(|a| a.capabilities.image_input);
+    let agent_name = view.agent.map(|a| a.name.as_str()).unwrap_or("Agent");
 
     ui.column()
         .w_fill()
         .items_center()
         .px(24)
-        .pb(12)
-        .pt(6)
+        .pb(10)
+        .pt(4)
         .bg(theme.background)
         .children(|ui| {
             // Centered column matching timeline's max_w(760)
-            ui.column().w_fill().max_w(760).gap(8).children(|ui| {
+            ui.column().w_fill().max_w(760).gap(6).children(|ui| {
                 if !view.queue.is_empty() {
                     ui.column()
                         .w_fill()
@@ -300,82 +664,83 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
                     }
                 }
 
-                if !view.state.file_mentions.is_empty() || !view.state.images.is_empty() {
-                    ui.flow().w_fill().gap(6).children(|ui| {
-                        let mut remove_file = None;
-                        for (idx, path) in view.state.file_mentions.iter().enumerate() {
-                            ui.key(("file", idx), |ui| {
-                                if ui.badge(format!("@{path}")).closable().closed() {
-                                    remove_file = Some(idx);
-                                }
-                            });
-                        }
-                        if let Some(idx) = remove_file {
-                            view.state.file_mentions.remove(idx);
-                        }
-
-                        let mut remove_img = None;
-                        for (idx, img) in view.state.images.iter().enumerate() {
-                            ui.key(("img", idx), |ui| {
-                                if ui
-                                    .badge(&img.label)
-                                    .icon(IconName::Image)
-                                    .closable()
-                                    .closed()
-                                {
-                                    remove_img = Some(idx);
-                                }
-                            });
-                        }
-                        if let Some(idx) = remove_img {
-                            view.state.images.remove(idx);
-                        }
-                    });
-                }
-
-                // Verre-style rounded floating composer card
+                // Native Verre floating rounded composer card (rounded-2xl, hairline border, soft shadow)
                 ui.column()
                     .w_fill()
-                    .px(14)
-                    .pt(12)
-                    .pb(10)
-                    .gap(8)
                     .bg(sem.composer_bg)
                     .border(1.0, sem.composer_border)
-                    .rounded(16)
+                    .rounded(20)
+                    .shadow(4, 1, theme.shadow)
                     .children(|ui| {
-                        let placeholder = if !view.connected {
-                            t!("composer-placeholder-disconnected").to_string()
-                        } else if is_running && can_steer {
-                            t!("composer-placeholder-steer").to_string()
-                        } else if is_running {
-                            t!("composer-placeholder-queue").to_string()
-                        } else if let Some(agent) = view.agent {
-                            t!("composer-placeholder-default", agent = agent.name.as_str())
-                                .to_string()
-                        } else {
-                            t!("composer-placeholder-generic").to_string()
-                        };
+                        // Attached files / images sit inside the top of the card like native Verre
+                        if !view.state.file_mentions.is_empty() || !view.state.images.is_empty() {
+                            ui.flow().w_fill().px(14).pt(12).gap(6).children(|ui| {
+                                let mut remove_file = None;
+                                for (idx, path) in view.state.file_mentions.iter().enumerate() {
+                                    ui.key(("file", idx), |ui| {
+                                        if ui.badge(format!("@{path}")).closable().closed() {
+                                            remove_file = Some(idx);
+                                        }
+                                    });
+                                }
+                                if let Some(idx) = remove_file {
+                                    view.state.file_mentions.remove(idx);
+                                }
 
-                        let input_res = ui
-                            .textarea(&mut view.state.draft)
-                            .placeholder(placeholder)
-                            .multiline(2)
-                            .max_rows(8)
-                            .unframed()
-                            .w_fill();
+                                let mut remove_img = None;
+                                for (idx, img) in view.state.images.iter().enumerate() {
+                                    ui.key(("img", idx), |ui| {
+                                        if ui
+                                            .badge(&img.label)
+                                            .icon(IconName::Image)
+                                            .closable()
+                                            .closed()
+                                        {
+                                            remove_img = Some(idx);
+                                        }
+                                    });
+                                }
+                                if let Some(idx) = remove_img {
+                                    view.state.images.remove(idx);
+                                }
+                            });
+                        }
 
-                        if input_res.changed() && view.has_cwd {
-                            let new_query = extract_trailing_at(&view.state.draft);
-                            if new_query != view.state.active_at_query {
-                                view.state.active_at_query = new_query.clone();
-                                if let Some(q) = new_query {
-                                    action = Some(ComposerAction::QueryFiles(q));
-                                } else {
-                                    view.state.file_suggestions.clear();
+                        // Borderless multiline input area (px-4 pt-3.5 pb-1)
+                        ui.column().w_fill().px(16).pt(14).pb(6).children(|ui| {
+                            let placeholder = if !view.connected {
+                                t!("composer-placeholder-disconnected").to_string()
+                            } else if is_running && can_steer {
+                                t!("composer-placeholder-steer").to_string()
+                            } else if is_running {
+                                t!("composer-placeholder-queue").to_string()
+                            } else if let Some(agent) = view.agent {
+                                t!("composer-placeholder-default", agent = agent.name.as_str())
+                                    .to_string()
+                            } else {
+                                t!("composer-placeholder-generic").to_string()
+                            };
+
+                            let input_res = ui
+                                .textarea(&mut view.state.draft)
+                                .placeholder(placeholder)
+                                .multiline(2)
+                                .max_rows(8)
+                                .unframed()
+                                .w_fill();
+
+                            if input_res.changed() && view.has_cwd {
+                                let new_query = extract_trailing_at(&view.state.draft);
+                                if new_query != view.state.active_at_query {
+                                    view.state.active_at_query = new_query.clone();
+                                    if let Some(q) = new_query {
+                                        action = Some(ComposerAction::QueryFiles(q));
+                                    } else {
+                                        view.state.file_suggestions.clear();
+                                    }
                                 }
                             }
-                        }
+                        });
 
                         let send_shortcut = ui.shortcut_pressed(Shortcut::command(Key::Enter))
                             || ui.shortcut_pressed(Shortcut::new(Key::Enter).ctrl());
@@ -387,154 +752,333 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
                             action = Some(ComposerAction::Send);
                         }
 
-                        // Compact bottom toolbar inside the composer card: [+] [model v] [thinking v] [mode v] ... [↑]
-                        ui.row().w_fill().gap(6).items_center().children(|ui| {
-                            if can_attach_image
-                                && ui
-                                    .button(t!("composer-paste-image"))
-                                    .icon(IconName::Plus)
-                                    .icon_only()
-                                    .tooltip(t!("composer-paste-image-tooltip"))
-                                    .small()
-                                    .ghost()
-                                    .clicked()
-                            {
-                                if let Some(clip) = ui.clipboard_image() {
-                                    if clip.png().len() <= 8 * 1024 * 1024 {
-                                        let b64 = base64::engine::general_purpose::STANDARD
-                                            .encode(clip.png());
-                                        let n = view.state.images.len() + 1;
-                                        view.state.images.push(ImageAttachment {
-                                            label: format!("clipboard-{n}.png"),
-                                            mime_type: "image/png".into(),
-                                            base64: b64,
-                                        });
-                                        ui.toast(t!("composer-attached-image"));
-                                    } else {
-                                        ui.toast(t!("composer-image-too-large")).warning();
+                        // Bottom controls row: [+] [Model v] [Brain High v] [ShieldOff Turbo v] ... [(↑)]
+                        ui.row()
+                            .w_fill()
+                            .px(10)
+                            .pt(2)
+                            .pb(10)
+                            .gap(4)
+                            .items_center()
+                            .children(|ui| {
+                                // '+' borderless trigger opening native Verre's add menu above
+                                let (_, plus_resp) = ui
+                                    .row()
+                                    .w(28)
+                                    .h(28)
+                                    .rounded(8)
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(theme.muted))
+                                    .children_with_response(|ui| {
+                                        ui.icon(IconName::Plus)
+                                            .size(16)
+                                            .text_color(theme.muted_foreground);
+                                    });
+                                ui.tooltip_with(&plus_resp, t!("composer-add-tooltip"))
+                                    .side(Side::Top);
+                                ui.dropdown_menu(&plus_resp).side(Side::Top).children(|ui| {
+                                    let mut img_item = ui
+                                        .menu_item(t!("composer-paste-image"))
+                                        .icon(IconName::Image);
+                                    if !can_attach_image {
+                                        img_item = img_item.description(t!(
+                                            "composer-no-images",
+                                            agent = agent_name
+                                        ));
                                     }
-                                } else {
-                                    ui.toast(t!("composer-no-clipboard-image"));
-                                }
-                            }
-
-                            ui.flow().w_fill().gap(6).items_center().children(|ui| {
-                                for opt in ordered_options(view.options) {
-                                    ui.key(&opt.id, |ui| {
-                                        let mut current = view
-                                            .selected_overrides
-                                            .and_then(|m| m.get(&opt.id))
-                                            .cloned()
-                                            .unwrap_or_else(|| opt.current_value.clone());
-                                        let choices: Vec<(String, String)> = opt
-                                            .choices
-                                            .iter()
-                                            .map(|c| (c.value.clone(), c.name.clone()))
-                                            .collect();
-                                        if !choices.is_empty()
-                                            && ui.select(&mut current, &choices).small().changed()
+                                    if img_item.clicked() {
+                                        if !can_attach_image {
+                                            ui.toast(t!("composer-no-images", agent = agent_name));
+                                        } else if let Some(clip) = ui.clipboard_image() {
+                                            if clip.png().len() <= 8 * 1024 * 1024 {
+                                                let b64 = base64::engine::general_purpose::STANDARD
+                                                    .encode(clip.png());
+                                                let n = view.state.images.len() + 1;
+                                                view.state.images.push(ImageAttachment {
+                                                    label: format!("clipboard-{n}.png"),
+                                                    mime_type: "image/png".into(),
+                                                    base64: b64,
+                                                });
+                                                ui.toast(t!("composer-attached-image"));
+                                            } else {
+                                                ui.toast(t!("composer-image-too-large")).warning();
+                                            }
+                                        } else {
+                                            ui.toast(t!("composer-no-clipboard-image"));
+                                        }
+                                    }
+                                    if view.has_cwd
+                                        && ui
+                                            .menu_item(t!("composer-mention-file"))
+                                            .icon(IconName::FileText)
+                                            .clicked()
+                                    {
+                                        if !view.state.draft.is_empty()
+                                            && !view.state.draft.ends_with(char::is_whitespace)
                                         {
+                                            view.state.draft.push(' ');
+                                        }
+                                        view.state.draft.push('@');
+                                        view.state.active_at_query = Some(String::new());
+                                        action = Some(ComposerAction::QueryFiles(String::new()));
+                                    }
+                                    if !view.commands.is_empty()
+                                        && ui
+                                            .menu_item(t!("composer-slash-command"))
+                                            .icon(IconName::Code)
+                                            .clicked()
+                                    {
+                                        if view.state.draft.trim().is_empty() {
+                                            view.state.draft = "/".into();
+                                        } else if !view.state.draft.starts_with('/') {
+                                            view.state.draft.insert(0, '/');
+                                        }
+                                    }
+                                });
+
+                                // Borderless inline option pickers matching native Verre OptionPicker
+                                let (primary_opts, extra_opts) =
+                                    partition_options(view.options, view.selected_overrides);
+
+                                for opt in primary_opts {
+                                    ui.key(&opt.id, |ui| {
+                                        if let Some(val) = render_option_picker(
+                                            ui,
+                                            opt,
+                                            view.selected_overrides,
+                                            &sem,
+                                        ) {
                                             action = Some(ComposerAction::SetOption {
                                                 option_id: opt.id.clone(),
-                                                value: current,
+                                                value: val,
                                             });
                                         }
                                     });
                                 }
 
-                                if view.needs_session_for_options
-                                    && ui
-                                        .button(t!("composer-load-options"))
-                                        .icon(IconName::Settings)
-                                        .small()
-                                        .ghost()
-                                        .clicked()
-                                {
-                                    action = Some(ComposerAction::PrepareNewOptions);
+                                if !extra_opts.is_empty() {
+                                    let (_, more_resp) = ui
+                                        .row()
+                                        .w(28)
+                                        .h(28)
+                                        .rounded(8)
+                                        .items_center()
+                                        .justify_center()
+                                        .hover(|s| s.bg(theme.muted))
+                                        .children_with_response(|ui| {
+                                            ui.icon(IconName::Settings)
+                                                .size(15)
+                                                .text_color(theme.muted_foreground);
+                                        });
+                                    ui.tooltip_with(&more_resp, t!("composer-more-options"))
+                                        .side(Side::Top);
+                                    ui.dropdown_menu(&more_resp).side(Side::Top).children(|ui| {
+                                        for opt in &extra_opts {
+                                            ui.key(&opt.id, |ui| {
+                                                let current_val = view
+                                                    .selected_overrides
+                                                    .and_then(|m| m.get(&opt.id))
+                                                    .map(String::as_str)
+                                                    .unwrap_or(opt.current_value.as_str());
+                                                let prepared = prepare_choices(opt);
+                                                ui.submenu(&opt.name).children(|ui| {
+                                                    for choice in &prepared {
+                                                        let selected =
+                                                            choice.choice.value == current_val;
+                                                        let mut item = ui
+                                                            .menu_item(&choice.label)
+                                                            .checked(selected);
+                                                        if let Some(desc) =
+                                                            &choice.choice.description
+                                                        {
+                                                            item = item.description(desc);
+                                                        }
+                                                        if choice.danger {
+                                                            item = item.icon(IconName::Warning);
+                                                        }
+                                                        if item.clicked() {
+                                                            action =
+                                                                Some(ComposerAction::SetOption {
+                                                                    option_id: opt.id.clone(),
+                                                                    value: choice
+                                                                        .choice
+                                                                        .value
+                                                                        .clone(),
+                                                                });
+                                                        }
+                                                    }
+                                                });
+                                            });
+                                        }
+                                    });
                                 }
+
+                                if view.needs_session_for_options {
+                                    let (_, load_resp) = ui
+                                        .row()
+                                        .h(28)
+                                        .px(8)
+                                        .gap(5)
+                                        .rounded(8)
+                                        .items_center()
+                                        .hover(|s| s.bg(theme.muted))
+                                        .children_with_response(|ui| {
+                                            ui.icon(IconName::Settings)
+                                                .size(14)
+                                                .text_color(theme.muted_foreground);
+                                            ui.text(t!("composer-load-options")).text_sm().muted();
+                                        });
+                                    if load_resp.clicked() {
+                                        action = Some(ComposerAction::PrepareNewOptions);
+                                    }
+                                }
+
+                                ui.spacer();
+
+                                // Right-side circular stop & send buttons matching native Verre
+                                ui.row().gap(6).items_center().children(|ui| {
+                                    if is_running {
+                                        let (_, stop_resp) = ui
+                                            .row()
+                                            .w(34)
+                                            .h(34)
+                                            .rounded(17)
+                                            .bg(theme.danger)
+                                            .items_center()
+                                            .justify_center()
+                                            .children_with_response(|ui| {
+                                                ui.canvas(12, 12).paint(|p| {
+                                                    p.rounded(
+                                                        Rect::new(2.0, 2.0, 8.0, 8.0),
+                                                        1.5,
+                                                        Color::hex(0xffffff),
+                                                    );
+                                                });
+                                            });
+                                        ui.tooltip_with(&stop_resp, t!("composer-stop"))
+                                            .side(Side::Top);
+                                        if stop_resp.clicked() {
+                                            action = Some(ComposerAction::Interrupt);
+                                        }
+                                    }
+
+                                    let has_content = view.state.can_send();
+                                    if !is_running || has_content {
+                                        let send_label = if is_running && can_steer {
+                                            t!("composer-steer")
+                                        } else if is_running {
+                                            t!("composer-queue")
+                                        } else {
+                                            t!("composer-send")
+                                        };
+                                        let ready =
+                                            view.connected && has_content && !view.state.sending;
+                                        let bg = if ready {
+                                            theme.accent
+                                        } else {
+                                            sem.send_idle_bg
+                                        };
+                                        let fg = if ready {
+                                            Color::hex(0xffffff)
+                                        } else {
+                                            sem.send_idle_fg
+                                        };
+                                        let hover_bg = if ready {
+                                            theme.accent_hover
+                                        } else {
+                                            sem.send_idle_bg
+                                        };
+                                        let (_, send_resp) = ui
+                                            .row()
+                                            .w(34)
+                                            .h(34)
+                                            .rounded(17)
+                                            .bg(bg)
+                                            .hover(|s| s.bg(hover_bg))
+                                            .items_center()
+                                            .justify_center()
+                                            .children_with_response(|ui| {
+                                                if view.state.sending {
+                                                    ui.spinner().size(14);
+                                                } else {
+                                                    ui.icon(IconName::ArrowUp)
+                                                        .size(16)
+                                                        .text_color(fg);
+                                                }
+                                            });
+                                        ui.tooltip_with(&send_resp, send_label).side(Side::Top);
+                                        if ready && send_resp.clicked() {
+                                            action = Some(ComposerAction::Send);
+                                        }
+                                    }
+                                });
                             });
-
-                            if is_running
-                                && ui
-                                    .button(t!("composer-stop"))
-                                    .icon(IconName::Stop)
-                                    .icon_only()
-                                    .tooltip(t!("composer-stop"))
-                                    .danger()
-                                    .small()
-                                    .clicked()
-                            {
-                                action = Some(ComposerAction::Interrupt);
-                            }
-
-                            let send_label = if is_running && can_steer {
-                                t!("composer-steer")
-                            } else if is_running {
-                                t!("composer-queue")
-                            } else {
-                                t!("composer-send")
-                            };
-                            let ready =
-                                view.connected && view.state.can_send() && !view.state.sending;
-                            let send_btn = ui
-                                .button(send_label.to_string())
-                                .icon(IconName::ArrowUp)
-                                .icon_only()
-                                .tooltip(send_label)
-                                .small()
-                                .loading(view.state.sending)
-                                .disabled(!ready);
-                            let send_btn = if ready {
-                                send_btn.primary()
-                            } else {
-                                send_btn.outline()
-                            };
-                            if send_btn.clicked() {
-                                action = Some(ComposerAction::Send);
-                            }
-                        });
                     });
 
-                // Bottom-right rate-limit progress strip (exact match with Verre desktop footer)
+                // Bottom-right rate-limit footer strip (exact match: `Gemini 7d ━━━─ 54%  Gemini 5h ━━━━ 92%`)
                 if !view.rate_limits.is_empty() {
+                    let all_labels: Vec<&str> =
+                        view.rate_limits.iter().map(|r| r.label.as_str()).collect();
+                    let shown = headline_limits(view.rate_limits);
                     ui.row()
                         .w_fill()
                         .px(4)
+                        .pt(2)
                         .gap(12)
                         .items_center()
                         .children(|ui| {
                             ui.spacer();
-                            for (idx, rl) in view.rate_limits.iter().take(3).enumerate() {
+                            for (idx, rl) in shown.into_iter().enumerate() {
                                 ui.key(("rl", idx), |ui| {
-                                    let pct = rl.used_percent.clamp(0.0, 100.0);
+                                    let used = rl.used_percent.clamp(0.0, 100.0);
+                                    let remaining = (100.0 - used).clamp(0.0, 100.0).round() as u32;
+                                    let short = short_limit_label(&rl.label, &all_labels);
                                     let track = sem.rate_track_bg;
-                                    let fill = if pct >= 90.0 {
-                                        theme.danger
-                                    } else if pct >= 75.0 {
-                                        theme.warning
+                                    let (fill, val_color) = if used >= 100.0 {
+                                        (theme.danger, theme.danger)
+                                    } else if used >= 80.0 {
+                                        (theme.warning, sem.warning_fg)
                                     } else {
-                                        sem.rate_fill_fg
+                                        (sem.rate_fill_fg, theme.foreground.alpha(0.84))
                                     };
-                                    ui.row().gap(6).items_center().children(|ui| {
-                                        ui.text(&rl.label).text_sm().muted();
-                                        ui.canvas(28, 6).paint(move |p| {
-                                            let (w, h) = p.size();
-                                            let bar_h = 3.5;
-                                            let y = (h - bar_h) * 0.5;
-                                            p.rounded(
-                                                Rect::new(0.0, y, w, bar_h),
-                                                bar_h * 0.5,
-                                                track,
-                                            );
-                                            let fw = (w * (pct as f32 / 100.0)).max(2.0);
-                                            p.rounded(
-                                                Rect::new(0.0, y, fw, bar_h),
-                                                bar_h * 0.5,
-                                                fill,
-                                            );
-                                        });
-                                        ui.text(format!("{pct:.0}%")).text_sm().muted().mono();
-                                    });
+                                    let (_, chip_resp) =
+                                        ui.row().gap(6).items_center().children_with_response(
+                                            |ui| {
+                                                ui.text(&short).text_sm().muted();
+                                                ui.canvas(22, 6).paint(move |p| {
+                                                    let (w, h) = p.size();
+                                                    let bar_h = 3.5;
+                                                    let y = (h - bar_h) * 0.5;
+                                                    p.rounded(
+                                                        Rect::new(0.0, y, w, bar_h),
+                                                        bar_h * 0.5,
+                                                        track,
+                                                    );
+                                                    if remaining > 0 {
+                                                        let fw = (w * (remaining as f32 / 100.0))
+                                                            .max(3.0);
+                                                        p.rounded(
+                                                            Rect::new(0.0, y, fw, bar_h),
+                                                            bar_h * 0.5,
+                                                            fill,
+                                                        );
+                                                    }
+                                                });
+                                                ui.text(format!("{remaining}%"))
+                                                    .text_sm()
+                                                    .font_medium()
+                                                    .text_color(val_color);
+                                            },
+                                        );
+                                    ui.tooltip_with(
+                                        &chip_resp,
+                                        format!(
+                                            "{}: {}% remaining ({:.0}% used)",
+                                            rl.label, remaining, used
+                                        ),
+                                    )
+                                    .side(Side::Top);
                                 });
                             }
                         });
@@ -543,6 +1087,285 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
         });
 
     action
+}
+
+fn render_option_picker(
+    ui: &mut Ui<'_>,
+    option: &ConfigOption,
+    selected_overrides: Option<&BTreeMap<String, String>>,
+    sem: &SemanticColors,
+) -> Option<String> {
+    let theme = ui.theme();
+    let choices = prepare_choices(option);
+    if choices.is_empty() {
+        return None;
+    }
+
+    let current_val = selected_overrides
+        .and_then(|m| m.get(&option.id))
+        .map(String::as_str)
+        .unwrap_or(option.current_value.as_str());
+    let current = choices.iter().find(|c| c.choice.value == current_val);
+    let danger = current.is_some_and(|c| c.danger);
+    let label = current
+        .map(|c| c.label.as_str())
+        .unwrap_or(option.name.as_str());
+    let tooltip = match current.and_then(|c| c.choice.description.as_deref()) {
+        Some(desc) => format!("{}: {label} — {desc}", option.name),
+        None => format!("{}: {label}", option.name),
+    };
+
+    let text_color = if danger {
+        theme.foreground
+    } else if current.is_some() {
+        theme.foreground.alpha(0.86)
+    } else {
+        theme.muted_foreground
+    };
+    let icon_color = if danger {
+        sem.warning_fg
+    } else {
+        theme.muted_foreground
+    };
+    let chevron_color = if danger {
+        sem.warning_fg.alpha(0.9)
+    } else {
+        theme.muted_foreground.alpha(0.7)
+    };
+
+    let (_, trigger) = ui
+        .row()
+        .h(28)
+        .px(8)
+        .gap(5)
+        .rounded(8)
+        .items_center()
+        .hover(|s| s.bg(theme.muted))
+        .children_with_response(|ui| {
+            if danger {
+                draw_shield_off_icon(ui, 15.0, icon_color);
+            } else {
+                match option.category {
+                    ConfigCategory::Model => {}
+                    ConfigCategory::ThoughtLevel => draw_brain_icon(ui, 15.0, icon_color),
+                    ConfigCategory::Mode => {
+                        ui.icon(IconName::Shield).size(14).text_color(icon_color);
+                    }
+                    ConfigCategory::Other => {
+                        ui.icon(IconName::Settings).size(14).text_color(icon_color);
+                    }
+                }
+            }
+            ui.text(label)
+                .font_medium()
+                .text_color(text_color)
+                .truncate();
+            ui.icon(IconName::ChevronDown)
+                .size(11)
+                .text_color(chevron_color);
+        });
+    ui.tooltip_with(&trigger, tooltip).side(Side::Top);
+
+    let mut chosen = None;
+    let safe_default = choices
+        .iter()
+        .find(|c| !c.danger)
+        .map(|c| c.choice.value.as_str());
+
+    ui.dropdown_menu(&trigger).side(Side::Top).children(|ui| {
+        ui.menu_label(&option.name);
+        let mut last_section: Option<&str> = None;
+        for entry in &choices {
+            if !entry.section.is_empty() && last_section != Some(entry.section.as_str()) {
+                if last_section.is_some() {
+                    ui.menu_separator();
+                }
+                ui.menu_label(&entry.section);
+                last_section = Some(entry.section.as_str());
+            }
+            let selected = entry.choice.value == current_val;
+            let mut item = ui.menu_item(&entry.label).checked(selected);
+            if let Some(desc) = &entry.choice.description {
+                item = item.description(desc);
+            }
+            if entry.danger {
+                item = item.icon(IconName::Warning);
+            }
+            if item.clicked() {
+                chosen = Some(entry.choice.value.clone());
+            }
+        }
+        if danger {
+            if let Some(default_val) = safe_default {
+                if default_val != current_val {
+                    ui.menu_separator();
+                    if ui
+                        .menu_item(t!("composer-reset-default"))
+                        .icon(IconName::RotateCcw)
+                        .clicked()
+                    {
+                        chosen = Some(default_val.to_owned());
+                    }
+                }
+            }
+        }
+    });
+
+    chosen
+}
+
+/// Lucide-style symmetric brain outline for the thinking-level control (matches native Verre).
+fn draw_brain_icon(ui: &mut Ui<'_>, size: f32, color: Color) {
+    ui.canvas(size, size).paint(move |p| {
+        let (w, h) = p.size();
+        let sx = w / 24.0;
+        let sy = h / 24.0;
+        let pt = |x: f32, y: f32| (x * sx, y * sy);
+        let style = StrokeStyle::new((1.65 * sx).max(1.2))
+            .cap(LineCap::Round)
+            .join(LineJoin::Round);
+
+        // Center fissure
+        let mut center = Path::new();
+        let (x0, y0) = pt(12.0, 5.0);
+        let (x1, y1) = pt(12.0, 19.0);
+        center.move_to(x0, y0).line_to(x1, y1);
+        p.stroke_path(&center, style, color);
+
+        // Left hemisphere
+        let mut left = Path::new();
+        left.move_to(12.0 * sx, 5.5 * sy)
+            .cubic_to(12.0 * sx, 3.0 * sy, 7.5 * sx, 3.0 * sy, 7.2 * sx, 6.0 * sy)
+            .cubic_to(4.2 * sx, 6.2 * sy, 3.2 * sx, 9.8 * sy, 5.2 * sx, 12.0 * sy)
+            .cubic_to(
+                3.0 * sx,
+                14.0 * sy,
+                4.4 * sx,
+                17.8 * sy,
+                7.4 * sx,
+                17.8 * sy,
+            )
+            .cubic_to(
+                7.8 * sx,
+                20.6 * sy,
+                12.0 * sx,
+                20.8 * sy,
+                12.0 * sx,
+                18.4 * sy,
+            );
+        p.stroke_path(&left, style, color);
+
+        // Right hemisphere (mirrored)
+        let mut right = Path::new();
+        right
+            .move_to(12.0 * sx, 5.5 * sy)
+            .cubic_to(
+                12.0 * sx,
+                3.0 * sy,
+                16.5 * sx,
+                3.0 * sy,
+                16.8 * sx,
+                6.0 * sy,
+            )
+            .cubic_to(
+                19.8 * sx,
+                6.2 * sy,
+                20.8 * sx,
+                9.8 * sy,
+                18.8 * sx,
+                12.0 * sy,
+            )
+            .cubic_to(
+                21.0 * sx,
+                14.0 * sy,
+                19.6 * sx,
+                17.8 * sy,
+                16.6 * sx,
+                17.8 * sy,
+            )
+            .cubic_to(
+                16.2 * sx,
+                20.6 * sy,
+                12.0 * sx,
+                20.8 * sy,
+                12.0 * sx,
+                18.4 * sy,
+            );
+        p.stroke_path(&right, style, color);
+
+        // Inner sulci curves
+        let mut creases = Path::new();
+        creases
+            .move_to(7.8 * sx, 9.2 * sy)
+            .quad_to(9.5 * sx, 9.5 * sy, 9.8 * sx, 11.2 * sy)
+            .move_to(16.2 * sx, 9.2 * sy)
+            .quad_to(14.5 * sx, 9.5 * sy, 14.2 * sx, 11.2 * sy)
+            .move_to(7.6 * sx, 14.6 * sy)
+            .quad_to(9.4 * sx, 14.4 * sy, 9.8 * sx, 13.0 * sy)
+            .move_to(16.4 * sx, 14.6 * sy)
+            .quad_to(14.6 * sx, 14.4 * sy, 14.2 * sx, 13.0 * sy);
+        p.stroke_path(&creases, style, color);
+    });
+}
+
+/// Lucide-style struck-through shield for danger/bypass modes (e.g. Turbo).
+fn draw_shield_off_icon(ui: &mut Ui<'_>, size: f32, color: Color) {
+    ui.canvas(size, size).paint(move |p| {
+        let (w, h) = p.size();
+        let sx = w / 24.0;
+        let sy = h / 24.0;
+        let style = StrokeStyle::new((1.8 * sx).max(1.25))
+            .cap(LineCap::Round)
+            .join(LineJoin::Round);
+
+        // Upper-right portion of shield (above diagonal slash)
+        let mut upper = Path::new();
+        upper
+            .move_to(8.8 * sx, 4.7 * sy)
+            .line_to(12.0 * sx, 3.0 * sy)
+            .line_to(19.5 * sx, 6.2 * sy)
+            .line_to(19.5 * sx, 11.8 * sy)
+            .cubic_to(
+                19.5 * sx,
+                13.8 * sy,
+                18.7 * sx,
+                15.6 * sy,
+                17.5 * sx,
+                17.0 * sy,
+            );
+        p.stroke_path(&upper, style, color);
+
+        // Lower-left portion of shield (below diagonal slash)
+        let mut lower = Path::new();
+        lower
+            .move_to(4.5 * sx, 7.6 * sy)
+            .line_to(4.5 * sx, 11.8 * sy)
+            .cubic_to(
+                4.5 * sx,
+                16.5 * sy,
+                8.2 * sx,
+                19.6 * sy,
+                12.0 * sx,
+                21.0 * sy,
+            )
+            .cubic_to(
+                13.5 * sx,
+                20.4 * sy,
+                15.0 * sx,
+                19.5 * sy,
+                16.2 * sx,
+                18.3 * sy,
+            );
+        p.stroke_path(&lower, style, color);
+
+        // Diagonal strike-through
+        p.line(
+            (2.5 * sx, 2.5 * sy),
+            (21.5 * sx, 21.5 * sy),
+            (1.8 * sx).max(1.25),
+            color,
+        );
+    });
 }
 
 pub fn unrecognized_slash_command<'a>(

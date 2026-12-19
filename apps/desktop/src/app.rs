@@ -26,7 +26,7 @@ use crate::{
         short_path,
         sidebar::{show_sidebar, SidebarAction, SidebarView},
         status_label,
-        timeline::{show_timeline, QuestionDrafts, TimelineAction},
+        timeline::{show_timeline, QuestionDrafts, TimelineAction, TimelineScrollState},
     },
 };
 
@@ -71,6 +71,7 @@ pub struct VerreRemoteApp {
     pub(crate) show_archived: bool,
     pub(crate) composer: ComposerState,
     pub(crate) question_drafts: QuestionDrafts,
+    pub(crate) timeline_scroll: TimelineScrollState,
     pub(crate) drawer: DrawerState,
     pub(crate) pair_form: PairFormState,
     pub(crate) settings_state: SettingsState,
@@ -121,6 +122,7 @@ impl VerreRemoteApp {
             show_archived: false,
             composer: ComposerState::default(),
             question_drafts: QuestionDrafts::default(),
+            timeline_scroll: TimelineScrollState::default(),
             drawer: DrawerState::default(),
             pair_form: PairFormState::default(),
             settings_state: SettingsState::default(),
@@ -219,6 +221,9 @@ impl VerreRemoteApp {
                             let cwd = tl.thread.cwd.clone();
                             let agent_id = tl.thread.agent_id.clone();
                             self.timelines.insert(tid.clone(), tl);
+                            if self.active_thread_id.as_deref() != Some(tid.as_str()) {
+                                self.timeline_scroll.reset_for_thread(&tid);
+                            }
                             self.active_thread_id = Some(tid);
                             self.creating_new_thread = false;
                             if let Some(cwd) = cwd {
@@ -235,6 +240,15 @@ impl VerreRemoteApp {
                             self.pending_toasts
                                 .push((true, format!("Could not open thread: {err}")));
                         }
+                    }
+                }
+                BridgeEvent::OlderItemsFinished {
+                    host_id,
+                    thread_id,
+                    error,
+                } => {
+                    if active_id.as_deref() == Some(host_id.as_str()) {
+                        self.timeline_scroll.on_older_finished(&thread_id, error);
                     }
                 }
                 BridgeEvent::ThreadStarted {
@@ -888,10 +902,15 @@ impl VerreRemoteApp {
             // Open thread timeline + composer
             if let Some(tid) = self.active_thread_id.clone() {
                 if let Some(timeline) = self.timelines.get(&tid).cloned() {
-                    if let Some(tl_action) = show_timeline(ui, &timeline, &mut self.question_drafts)
-                    {
+                    if let Some(tl_action) = show_timeline(
+                        ui,
+                        &timeline,
+                        &mut self.question_drafts,
+                        &mut self.timeline_scroll,
+                    ) {
                         match tl_action {
                             TimelineAction::LoadOlder => {
+                                self.timeline_scroll.mark_loading_older();
                                 self.bridge.load_older_items(tid.clone());
                             }
                             TimelineAction::Respond {
@@ -1164,6 +1183,7 @@ impl VerreRemoteApp {
             ComposerAction::Send => {
                 let content = self.composer.build_content();
                 self.composer.sending = true;
+                self.timeline_scroll.request_scroll_to_end();
                 self.bridge
                     .send_message(tid.to_owned(), content, None, false);
             }

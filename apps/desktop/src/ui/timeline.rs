@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use cpui::{t, IconName, Ui};
+use cpui::{t, IconName, ScrollMetrics, Ui};
 use verre_client::ThreadTimeline;
 use verre_proto::{
     ContentBlock, InteractionRequest, Item, ItemKind, NoticeLevel, PermissionOptionKind,
@@ -20,6 +20,88 @@ pub struct QuestionDrafts {
     pub free_text: HashMap<String, BTreeMap<String, String>>,
     /// Tracks which grouped step-blocks are currently expanded (`first_item_id`).
     pub expanded_step_groups: HashSet<String>,
+}
+
+/// Distance from the top of the timeline (in logical px) at which older history automatically
+/// starts loading while the user scrolls up.
+const AUTO_LOAD_TOP_PX: f32 = 240.0;
+/// Distance from the bottom (in logical px) within which the timeline sticks to the latest end.
+const BOTTOM_SLACK_PX: f32 = 48.0;
+/// Distance from the bottom (in logical px) before showing the "Jump to latest" pill.
+const JUMP_PILL_SHOW_PX: f32 = 96.0;
+/// Safety cap on consecutive automatic loads without the scroll offset moving past the top zone.
+const MAX_CONSECUTIVE_AUTO_LOADS: u8 = 3;
+
+#[derive(Debug, Clone, Copy)]
+struct PrependAnchor {
+    offset_before: f32,
+    extent_before: f32,
+    passes_waited: u8,
+}
+
+/// Manages seamless upward pagination and scroll-position anchoring for the active thread timeline.
+#[derive(Debug, Default)]
+pub struct TimelineScrollState {
+    thread_id: Option<String>,
+    loading_older: bool,
+    load_older_error: Option<String>,
+    prepend_anchor: Option<PrependAnchor>,
+    last_metrics: Option<ScrollMetrics>,
+    last_oldest_ordinal: Option<u64>,
+    away_from_bottom: bool,
+    show_jump_pill: bool,
+    pending_scroll_to_end: bool,
+    settle_frames: u8,
+    auto_fill_count: u8,
+}
+
+impl TimelineScrollState {
+    pub fn reset_for_thread(&mut self, thread_id: &str) {
+        if self.thread_id.as_deref() == Some(thread_id) {
+            return;
+        }
+        *self = Self {
+            thread_id: Some(thread_id.to_owned()),
+            pending_scroll_to_end: true,
+            settle_frames: 3,
+            ..Self::default()
+        };
+    }
+
+    pub fn request_scroll_to_end(&mut self) {
+        self.pending_scroll_to_end = true;
+        self.away_from_bottom = false;
+        self.show_jump_pill = false;
+        self.prepend_anchor = None;
+    }
+
+    pub fn mark_loading_older(&mut self) {
+        self.loading_older = true;
+        self.load_older_error = None;
+    }
+
+    pub fn on_older_finished(&mut self, thread_id: &str, error: Option<String>) {
+        if self.thread_id.as_deref() != Some(thread_id) {
+            return;
+        }
+        self.loading_older = false;
+        self.load_older_error = error;
+    }
+}
+
+/// Computes the anchored scroll offset after older history is prepended above the viewport.
+/// Returns `Some(new_offset)` when content grew above the current position.
+pub fn anchored_offset_after_prepend(
+    offset_before: f32,
+    extent_before: f32,
+    extent_after: f32,
+    max_offset_after: f32,
+) -> Option<f32> {
+    let delta = extent_after - extent_before;
+    if delta <= 0.5 {
+        return None;
+    }
+    Some((offset_before + delta).clamp(0.0, max_offset_after.max(0.0)))
 }
 
 pub enum TimelineAction {
@@ -90,33 +172,73 @@ pub fn show_timeline(
     ui: &mut Ui<'_>,
     timeline: &ThreadTimeline,
     drafts: &mut QuestionDrafts,
+    scroll: &mut TimelineScrollState,
 ) -> Option<TimelineAction> {
     let mut action = None;
+    let theme = ui.theme();
+    scroll.reset_for_thread(&timeline.thread.id);
+
+    let oldest_ordinal = timeline.oldest_ordinal();
+    let older_prepended = matches!(
+        (oldest_ordinal, scroll.last_oldest_ordinal),
+        (Some(curr), Some(prev)) if curr < prev
+    );
+    if older_prepended {
+        scroll.loading_older = false;
+    }
+
+    // Only keep stick_to_end enabled when reading at the latest end and NOT in the middle of
+    // prepending older history; otherwise CPUI's sticky pass would jump back to the bottom.
+    let stick_to_end = !older_prepended
+        && scroll.prepend_anchor.is_none()
+        && !scroll.loading_older
+        && !scroll.away_from_bottom;
+
     let blocks = group_items(&timeline.items);
 
-    ui.scroll()
-        .fill()
-        .stick_to_end()
-        .px(24)
-        .py(20)
-        .children(|ui| {
+    let scroll_resp = ui.key(("timeline-scroll", &timeline.thread.id), |ui| {
+        let mut scroller = ui.scroll().fill().px(24).py(20);
+        if stick_to_end {
+            scroller = scroller.stick_to_end();
+        }
+        let (_, resp) = scroller.children_with_response(|ui| {
             // Centered reading column (max 760px, matching Verre's --chat-content-max-width)
             ui.column().w_fill().items_center().children(|ui| {
                 ui.column().w_fill().max_w(760).gap(16).children(|ui| {
-                    if timeline.has_more {
-                        ui.row().w_fill().children(|ui| {
-                            ui.spacer();
-                            if ui
-                                .button(t!("timeline-load-earlier"))
-                                .icon(IconName::History)
-                                .outline()
-                                .small()
-                                .clicked()
-                            {
-                                action = Some(TimelineAction::LoadOlder);
-                            }
-                            ui.spacer();
-                        });
+                    if scroll.loading_older {
+                        ui.row()
+                            .w_fill()
+                            .py(6)
+                            .gap(8)
+                            .items_center()
+                            .justify_center()
+                            .children(|ui| {
+                                ui.spinner().size(13);
+                                ui.text(t!("timeline-loading-earlier")).text_sm().muted();
+                            });
+                    } else if let Some(err) = scroll.load_older_error.clone() {
+                        ui.row()
+                            .w_fill()
+                            .py(6)
+                            .gap(8)
+                            .items_center()
+                            .justify_center()
+                            .children(|ui| {
+                                ui.text(t!("timeline-load-earlier-failed", error = err.as_str()))
+                                    .text_sm()
+                                    .text_color(theme.danger);
+                                if ui
+                                    .button(t!("timeline-retry-earlier"))
+                                    .icon(IconName::Refresh)
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                                {
+                                    scroll.load_older_error = None;
+                                    scroll.auto_fill_count = 0;
+                                    action = Some(TimelineAction::LoadOlder);
+                                }
+                            });
                     }
 
                     if timeline.items.is_empty() {
@@ -157,6 +279,120 @@ pub fn show_timeline(
                 });
             });
         });
+        resp
+    });
+
+    // Apply scroll anchoring and automatic upward pagination using CPUI's layout metrics.
+    let metrics = ui.scroll_metrics(&scroll_resp);
+    if older_prepended {
+        if let Some(m) = metrics.or(scroll.last_metrics) {
+            scroll.prepend_anchor = Some(PrependAnchor {
+                offset_before: m.offset,
+                extent_before: m.extent,
+                passes_waited: 0,
+            });
+        }
+        scroll.last_oldest_ordinal = oldest_ordinal;
+    } else if let Some(mut anchor) = scroll.prepend_anchor.take() {
+        if let Some(m) = metrics {
+            if let Some(target) = anchored_offset_after_prepend(
+                anchor.offset_before,
+                anchor.extent_before,
+                m.extent,
+                m.max_offset(),
+            ) {
+                ui.set_scroll_offset(&scroll_resp, target);
+                let dist = (m.max_offset() - target).max(0.0);
+                scroll.away_from_bottom = dist > BOTTOM_SLACK_PX;
+                scroll.show_jump_pill = dist > JUMP_PILL_SHOW_PX;
+                if target > AUTO_LOAD_TOP_PX {
+                    scroll.auto_fill_count = 0;
+                }
+            } else if anchor.passes_waited < 2 {
+                anchor.passes_waited += 1;
+                scroll.prepend_anchor = Some(anchor);
+            }
+            scroll.last_metrics = Some(m);
+        } else if anchor.passes_waited < 2 {
+            anchor.passes_waited += 1;
+            scroll.prepend_anchor = Some(anchor);
+        }
+        scroll.last_oldest_ordinal = oldest_ordinal;
+    } else {
+        scroll.last_oldest_ordinal = oldest_ordinal;
+        if scroll.pending_scroll_to_end {
+            ui.scroll_to_end(&scroll_resp);
+            scroll.pending_scroll_to_end = false;
+            scroll.away_from_bottom = false;
+        } else if let Some(m) = metrics {
+            scroll.last_metrics = Some(m);
+            let dist_from_bottom = (m.max_offset() - m.offset).max(0.0);
+            if scroll.settle_frames > 0 {
+                scroll.settle_frames -= 1;
+                if m.max_offset() > 0.0 && dist_from_bottom > BOTTOM_SLACK_PX {
+                    ui.scroll_to_end(&scroll_resp);
+                }
+            } else {
+                scroll.away_from_bottom = dist_from_bottom > BOTTOM_SLACK_PX;
+                if dist_from_bottom > JUMP_PILL_SHOW_PX {
+                    scroll.show_jump_pill = true;
+                } else if dist_from_bottom <= BOTTOM_SLACK_PX {
+                    scroll.show_jump_pill = false;
+                }
+                if m.offset > AUTO_LOAD_TOP_PX {
+                    scroll.auto_fill_count = 0;
+                }
+                if timeline.has_more
+                    && !scroll.loading_older
+                    && scroll.load_older_error.is_none()
+                    && action.is_none()
+                    && m.offset <= AUTO_LOAD_TOP_PX
+                    && scroll.auto_fill_count < MAX_CONSECUTIVE_AUTO_LOADS
+                {
+                    scroll.auto_fill_count += 1;
+                    action = Some(TimelineAction::LoadOlder);
+                }
+            }
+        }
+    }
+
+    // Subtle jump-to-latest bar when scrolled up in history so returning to live output is 1 click.
+    if scroll.show_jump_pill {
+        ui.row()
+            .w_fill()
+            .px(24)
+            .pb(4)
+            .justify_center()
+            .children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .max_w(760)
+                    .justify_center()
+                    .children(|ui| {
+                        let (_, jump_resp) = ui
+                            .row()
+                            .h(28)
+                            .px(12)
+                            .gap(5)
+                            .rounded(14)
+                            .bg(theme.surface)
+                            .border(1.0, theme.border)
+                            .shadow_sm()
+                            .items_center()
+                            .hover(|s| s.bg(theme.muted))
+                            .children_with_response(|ui| {
+                                ui.icon(IconName::ArrowDown)
+                                    .size(13)
+                                    .text_color(theme.muted_foreground);
+                                ui.text(t!("timeline-jump-latest")).text_sm().font_medium();
+                            });
+                        if jump_resp.clicked() {
+                            scroll.request_scroll_to_end();
+                            ui.scroll_to_end(&scroll_resp);
+                        }
+                    });
+            });
+    }
 
     action
 }

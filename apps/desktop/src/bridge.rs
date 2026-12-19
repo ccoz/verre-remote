@@ -55,6 +55,11 @@ pub enum BridgeEvent {
         host_id: String,
         result: Result<Box<ThreadOpenResult>, String>,
     },
+    OlderItemsFinished {
+        host_id: String,
+        thread_id: String,
+        error: Option<String>,
+    },
     ThreadStarted {
         host_id: String,
         client_message_id: String,
@@ -425,22 +430,26 @@ impl ClientBridge {
     }
 
     pub fn load_older_items(&self, thread_id: String) {
-        let Some((_, client)) = self.current_client() else {
+        let Some((host_id, client)) = self.current_client() else {
             return;
         };
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         self.runtime.spawn(async move {
-            if let Err(err) = client.threads_load_older(thread_id, Some(100)).await {
-                emit_with(
-                    &tx,
-                    &waker,
-                    BridgeEvent::ActionNotice {
-                        tone_danger: true,
-                        message: format!("Could not load earlier history: {err}"),
-                    },
-                );
-            }
+            let error = client
+                .threads_load_older(thread_id.clone(), Some(100))
+                .await
+                .err()
+                .map(|err| err.to_string());
+            emit_with(
+                &tx,
+                &waker,
+                BridgeEvent::OlderItemsFinished {
+                    host_id,
+                    thread_id,
+                    error,
+                },
+            );
         });
     }
 

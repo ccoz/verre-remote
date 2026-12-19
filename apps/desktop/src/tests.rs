@@ -19,14 +19,15 @@ use verre_client::ConnectionState;
 use verre_proto::{
     rpc::{
         AgentsResult, AppInfo, AuthSession, FilePreviewContent, GitDiffResult, GitFileChange,
-        GitStatusResult, ProjectsResult, RpcRequest, RpcResponse, ThreadOpenResult,
-        ThreadRawResult, ThreadSideQuestionResult, ThreadsListResult, WorkspaceFileResult,
+        GitStatusResult, ProjectsResult, RpcRequest, RpcResponse, ThreadFindMatch,
+        ThreadOpenResult, ThreadRawResult, ThreadSideQuestionResult, ThreadsListResult,
+        WorkspaceFileResult,
     },
     AgentAuth, AgentCapabilities, AgentInfo, AgentKind, AuthState, ConfigCategory, ConfigChoice,
     ConfigOption, ContentBlock, ForkCapabilities, InteractionRequest, Item, ItemKind, NoticeLevel,
-    PermissionOption, PermissionOptionKind, Project, RawDirection, RawEntry, RequestBody,
-    SlashCommand, StopReason, ThreadSource, ThreadStatus, ThreadSummary, ThreadUsage, ToolCall,
-    ToolContent, ToolKind, ToolStatus, PROTOCOL_VERSION,
+    PermissionOption, PermissionOptionKind, Project, RateLimit, RawDirection, RawEntry,
+    RequestBody, SlashCommand, StopReason, ThreadSource, ThreadStatus, ThreadSummary, ThreadUsage,
+    TokenUsage, ToolCall, ToolContent, ToolKind, ToolStatus, PROTOCOL_VERSION,
 };
 
 use crate::{
@@ -37,8 +38,9 @@ use crate::{
     ui::{
         agent_icons::parse_svg_path,
         composer::{
-            is_danger_choice, partition_options, short_limit_label, show_composer,
-            unrecognized_slash_command, ComposerAction, ComposerState, ComposerView,
+            context_meter_stats, format_tokens, is_danger_choice, partition_options,
+            short_limit_label, show_composer, slash_command_query, unrecognized_slash_command,
+            ComposerAction, ComposerState, ComposerView,
         },
         drawer::{wrap_wire_payload, DrawerTab},
         history_edit::{
@@ -47,8 +49,8 @@ use crate::{
         },
         hosts_dialog::PairFormState,
         timeline::{
-            anchored_offset_after_prepend, show_timeline, QuestionDrafts, TimelineAction,
-            TimelineScrollState,
+            anchored_offset_after_prepend, format_resume_command, format_thread_as_markdown,
+            show_timeline, QuestionDrafts, ThreadFindState, TimelineAction, TimelineScrollState,
         },
     },
 };
@@ -337,6 +339,7 @@ fn composer_enter_sends_and_ctrl_enter_inserts_newline() {
                     needs_session_for_options: false,
                     commands: &[],
                     queue: &[],
+                    usage: None,
                     rate_limits: &[],
                     has_cwd: false,
                 },
@@ -1074,6 +1077,7 @@ fn timeline_worklog_expands_steps_and_surfaces_delegated_child_card() {
         agents: Vec<AgentInfo>,
         drafts: QuestionDrafts,
         scroll: TimelineScrollState,
+        find: ThreadFindState,
         last_action: Option<TimelineAction>,
     }
 
@@ -1086,6 +1090,7 @@ fn timeline_worklog_expands_steps_and_surfaces_delegated_child_card() {
                 &self.agents,
                 &mut self.drafts,
                 &mut self.scroll,
+                &mut self.find,
             ) {
                 self.last_action = Some(a);
             }
@@ -1100,6 +1105,7 @@ fn timeline_worklog_expands_steps_and_surfaces_delegated_child_card() {
         agents,
         drafts,
         scroll: TimelineScrollState::default(),
+        find: ThreadFindState::default(),
         last_action: None,
     };
 
@@ -1428,6 +1434,7 @@ fn timeline_surfaces_per_turn_fork_and_branch_edit_for_antigravity_v0_7_6() {
         agents: Vec<AgentInfo>,
         drafts: QuestionDrafts,
         scroll: TimelineScrollState,
+        find: ThreadFindState,
         last_action: Option<TimelineAction>,
     }
 
@@ -1440,6 +1447,7 @@ fn timeline_surfaces_per_turn_fork_and_branch_edit_for_antigravity_v0_7_6() {
                 &self.agents,
                 &mut self.drafts,
                 &mut self.scroll,
+                &mut self.find,
             ) {
                 self.last_action = Some(a);
             }
@@ -1453,6 +1461,7 @@ fn timeline_surfaces_per_turn_fork_and_branch_edit_for_antigravity_v0_7_6() {
             agents,
             drafts: QuestionDrafts::default(),
             scroll: TimelineScrollState::default(),
+            find: ThreadFindState::default(),
             last_action: None,
         },
     );
@@ -1480,4 +1489,206 @@ fn timeline_surfaces_per_turn_fork_and_branch_edit_for_antigravity_v0_7_6() {
             turn_id: Some(ref tid)
         }) if tid == "step-4"
     ));
+}
+
+#[test]
+fn composer_renders_context_percent_meter_and_slash_command_autocomplete() {
+    let _guard = LANG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    install_translations();
+    cpui::i18n::set_language("en-US");
+
+    // Unit checks on context_meter_stats, format_tokens, slash_command_query
+    let usage = ThreadUsage {
+        last_turn: Some(TokenUsage {
+            input: Some(14_200),
+            cached_input: Some(9_800),
+            output: Some(420),
+            reasoning: Some(120),
+            context_used: Some(48_960),
+            context_window: Some(272_000),
+        }),
+        total: None,
+        rate_limits: vec![],
+    };
+    assert_eq!(
+        context_meter_stats(Some(&usage)),
+        Some((48_960, 272_000, 18))
+    );
+    assert_eq!(format_tokens(420), "420");
+    assert_eq!(format_tokens(14_620), "14.6k");
+    assert_eq!(format_tokens(272_000), "272k");
+    assert_eq!(format_tokens(1_250_000), "1.2M");
+    assert_eq!(slash_command_query("/com"), Some("com"));
+    assert_eq!(slash_command_query("/"), Some(""));
+    assert_eq!(slash_command_query("/compact now"), None);
+    assert_eq!(slash_command_query("hello /compact"), None);
+
+    struct ComposerMeterApp {
+        state: ComposerState,
+        usage: ThreadUsage,
+        rate_limits: Vec<RateLimit>,
+        commands: Vec<SlashCommand>,
+    }
+
+    impl cpui::App for ComposerMeterApp {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            let _ = show_composer(
+                ui,
+                ComposerView {
+                    state: &mut self.state,
+                    agent: None,
+                    status: Some(ThreadStatus::Idle),
+                    resumable: true,
+                    connected: true,
+                    options: &[],
+                    selected_overrides: None,
+                    needs_session_for_options: false,
+                    commands: &self.commands,
+                    queue: &[],
+                    usage: Some(&self.usage),
+                    rate_limits: &self.rate_limits,
+                    has_cwd: true,
+                },
+            );
+        }
+    }
+
+    let state = ComposerState {
+        draft: "/com".into(),
+        ..Default::default()
+    };
+    let app = ComposerMeterApp {
+        state,
+        usage,
+        rate_limits: vec![RateLimit {
+            label: "Gemini Models (5h)".into(),
+            used_percent: 8.0,
+            resets_at: None,
+            detail: None,
+        }],
+        commands: vec![SlashCommand {
+            name: "compact".into(),
+            description: Some("Compact conversation context".into()),
+            input_hint: None,
+            native: Some(true),
+        }],
+    };
+    let mut harness = Harness::with(Setup::new().size(900, 420), app);
+    harness.frame();
+
+    let labels: Vec<String> = harness
+        .all(Role::Label)
+        .into_iter()
+        .filter_map(|e| e.name().map(ToOwned::to_owned))
+        .collect();
+    assert!(
+        labels.iter().any(|l| l == "Context") && labels.iter().any(|l| l == "18%"),
+        "expected Context 18% meter beneath composer, got: {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|l| l == "92%"),
+        "expected rate limit chip alongside context meter, got: {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|l| l == "/compact"),
+        "expected /compact slash autocomplete popup, got: {labels:?}"
+    );
+}
+
+#[test]
+fn thread_find_markdown_export_and_resume_command_helpers() {
+    let mut find = ThreadFindState::default();
+    find.open_for_thread("t1");
+    find.matches = vec![
+        ThreadFindMatch {
+            item_id: "i1".into(),
+            ordinal: 1,
+            count: 1,
+        },
+        ThreadFindMatch {
+            item_id: "i2".into(),
+            ordinal: 2,
+            count: 2,
+        },
+    ];
+    assert_eq!(find.active_item_id(), Some("i1"));
+    find.step_next();
+    assert_eq!(find.active_item_id(), Some("i2"));
+    find.step_next();
+    assert_eq!(find.active_item_id(), Some("i1"));
+    find.step_prev();
+    assert_eq!(find.active_item_id(), Some("i2"));
+
+    assert_eq!(
+        format_resume_command(
+            &["claude".into(), "--resume".into(), "{id}".into()],
+            "sess-123"
+        ),
+        Some("claude --resume sess-123".into())
+    );
+    assert_eq!(
+        format_resume_command(
+            &["agy".into(), "--conversation".into(), "{id}".into()],
+            "id with space"
+        ),
+        Some("agy --conversation 'id with space'".into())
+    );
+
+    let tl = verre_client::ThreadTimeline::from_open(ThreadOpenResult {
+        thread: ThreadSummary {
+            id: "claude:s1".into(),
+            agent_id: "claude".into(),
+            native_id: "s1".into(),
+            title: "Demo Chat".into(),
+            preview: None,
+            cwd: Some("/work".into()),
+            created_at: None,
+            updated_at: 1,
+            source: ThreadSource::Verre,
+            origin: None,
+            status: ThreadStatus::Idle,
+            live: false,
+            resumable: true,
+            parent: None,
+            child_count: 0,
+            model: None,
+            archived: false,
+            pinned: false,
+            internal: false,
+            unseen_failure_id: None,
+        },
+        items: vec![
+            Item {
+                id: "u1".into(),
+                ordinal: 1,
+                ts: None,
+                turn_id: None,
+                kind: ItemKind::UserMessage {
+                    content: vec![ContentBlock::Text {
+                        text: "Hello!".into(),
+                    }],
+                },
+            },
+            Item {
+                id: "a1".into(),
+                ordinal: 2,
+                ts: None,
+                turn_id: None,
+                kind: ItemKind::AgentMessage {
+                    text: "Hi there.".into(),
+                    streaming: false,
+                },
+            },
+        ],
+        has_more: false,
+        seq: 2,
+        options: vec![],
+        commands: vec![],
+        usage: ThreadUsage::default(),
+        queue: vec![],
+    });
+    let md = format_thread_as_markdown(&tl, "Claude Code");
+    assert!(md.contains("# Demo Chat"));
+    assert!(md.contains("## User\n\nHello!"));
+    assert!(md.contains("## Claude Code\n\nHi there."));
 }

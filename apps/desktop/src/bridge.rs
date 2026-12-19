@@ -13,8 +13,9 @@ use verre_client::{
 use verre_proto::{
     rpc::{
         AgentMentionsParams, AgentOptionsParams, AgentOptionsResult, AppInfo, FsFindParams,
-        FsListResult, GitDiffResult, GitStatusResult, RemoteStatus, RewindFilesResult, SearchHit,
-        SearchParams, ThreadForkParams, ThreadOpenResult, ThreadRespondParams,
+        FsListResult, GitDiffResult, GitStatusResult, ProjectArchiveParams, ProjectUpdateParams,
+        RemoteStatus, RewindFilesResult, SearchHit, SearchParams, ThreadFindMatch,
+        ThreadFindParams, ThreadForkParams, ThreadOpenResult, ThreadRespondParams,
         ThreadRewindFilesParams, ThreadRollbackParams, ThreadSendParams, ThreadSetOptionParams,
         ThreadSideQuestionParams, ThreadStartParams, ThreadUpdateParams, WorkspaceFileResult,
     },
@@ -94,6 +95,20 @@ pub enum BridgeEvent {
         thread_id: String,
         question_id: u64,
         result: Result<String, String>,
+    },
+    ThreadFindResults {
+        thread_id: String,
+        query: String,
+        result: Result<Vec<ThreadFindMatch>, String>,
+    },
+    ThreadDeletePreviewLoaded {
+        thread_id: String,
+        result: Result<Vec<String>, String>,
+    },
+    ThreadDeleted {
+        host_id: String,
+        thread_id: String,
+        result: Result<(), String>,
     },
     AgentOptionsLoaded {
         agent_id: String,
@@ -1162,6 +1177,138 @@ impl ClientBridge {
                     },
                 ),
             }
+        });
+    }
+
+    pub fn update_project(&self, path: String, pinned: Option<bool>, hidden: Option<bool>) {
+        let Some((_, client)) = self.current_client() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime.spawn(async move {
+            match client
+                .projects_update(ProjectUpdateParams {
+                    path,
+                    name: None,
+                    pinned,
+                    hidden,
+                })
+                .await
+            {
+                Ok(_) => {
+                    let _ = client.projects_list().await;
+                }
+                Err(err) => emit_with(
+                    &tx,
+                    &waker,
+                    BridgeEvent::ActionNotice {
+                        tone_danger: true,
+                        message: format!("Could not update project: {err}"),
+                    },
+                ),
+            }
+        });
+    }
+
+    pub fn archive_project_threads(&self, path: String) {
+        let Some((_, client)) = self.current_client() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime.spawn(async move {
+            match client
+                .projects_archive_threads(ProjectArchiveParams {
+                    path,
+                    thread_ids: None,
+                })
+                .await
+            {
+                Ok(_) => {
+                    client.refresh_all().await;
+                }
+                Err(err) => emit_with(
+                    &tx,
+                    &waker,
+                    BridgeEvent::ActionNotice {
+                        tone_danger: true,
+                        message: format!("Could not archive project conversations: {err}"),
+                    },
+                ),
+            }
+        });
+    }
+
+    pub fn find_in_thread(&self, thread_id: String, query: String) {
+        let Some((_, client)) = self.current_client() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .threads_find(ThreadFindParams {
+                    thread_id: thread_id.clone(),
+                    query: query.clone(),
+                })
+                .await
+                .map(|r| r.matches)
+                .map_err(|e| e.to_string());
+            emit_with(
+                &tx,
+                &waker,
+                BridgeEvent::ThreadFindResults {
+                    thread_id,
+                    query,
+                    result,
+                },
+            );
+        });
+    }
+
+    pub fn delete_thread_preview(&self, thread_id: String) {
+        let Some((_, client)) = self.current_client() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .threads_delete_preview(thread_id.clone())
+                .await
+                .map_err(|e| e.to_string());
+            emit_with(
+                &tx,
+                &waker,
+                BridgeEvent::ThreadDeletePreviewLoaded { thread_id, result },
+            );
+        });
+    }
+
+    pub fn delete_thread(&self, thread_id: String, child_ids: Vec<String>) {
+        let Some((host_id, client)) = self.current_client() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .threads_delete(thread_id.clone(), child_ids)
+                .await
+                .map_err(|e| e.to_string());
+            if result.is_ok() {
+                client.refresh_all().await;
+            }
+            emit_with(
+                &tx,
+                &waker,
+                BridgeEvent::ThreadDeleted {
+                    host_id,
+                    thread_id,
+                    result,
+                },
+            );
         });
     }
 }

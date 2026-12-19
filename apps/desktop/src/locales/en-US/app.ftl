@@ -295,3 +295,41 @@ side-empty = Answers use the context of this conversation and stay out of it.
 side-command = Ask a side question without interrupting
 side-text-only = Side questions accept text only.
 side-unsupported = This agent does not support side questions on this session.
+
+# Composer context meter & slash command picker
+composer-context-short = Context
+composer-context-used = Context: { $n }% used
+composer-context-tokens = { $used } of { $window } tokens
+composer-commands-header = Commands
+
+# In-thread find & working state
+find-placeholder = Find in thread
+find-previous = Previous match
+find-next = Next match
+find-close = Close find
+find-no-results = No results
+timeline-working = Working…
+
+# Thread menu parity, Markdown export & permanent deletion
+thread-open-parent = Open parent session
+thread-copy-resume = Copy resume command
+thread-copied-resume = Copied resume command
+thread-copy-markdown = Copy as Markdown
+thread-copied-markdown = Copied conversation as Markdown
+thread-export-markdown = Export as Markdown
+thread-exported-markdown = Exported Markdown to { $path }
+thread-export-failed = Could not export Markdown: { $error }
+thread-copy-id = Copy session id
+thread-copied-id = Copied session ID
+thread-delete = Delete…
+thread-delete-unsupported = { $agent } can't delete a single conversation
+thread-delete-title = Delete this conversation for good?
+thread-delete-body = { $agent } deletes it from its own records, so it is gone from { $agent } too. Verre also clears its search entry, draft, name and diagnostics. Files in the project stay as they are.
+thread-delete-children = This also permanently deletes linked background sub-sessions ({ $count }) and clears their drafts.
+thread-delete-confirm = Delete
+thread-deleted = Conversation deleted
+sidebar-pin-project = Pin project
+sidebar-unpin-project = Unpin project
+sidebar-archive-all-project = Archive all conversations
+action-retry = Retry
+action-loading = Loading…

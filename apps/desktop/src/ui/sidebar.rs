@@ -23,12 +23,18 @@ pub enum SidebarAction {
     SearchClear,
     ToggleShowArchived,
     ToggleProjectCollapsed(String),
+    TogglePinThread(String, bool),
+    ToggleArchiveThread(String, bool),
+    DeleteThread(Box<ThreadSummary>),
+    TogglePinProject(String, bool),
+    ArchiveProjectThreads(String),
 }
 
 pub struct SidebarView<'a> {
     pub hosts: &'a [HostProfile],
     pub active_host: Option<&'a HostProfile>,
     pub connection: &'a ConnectionState,
+    pub can_manage_host: bool,
     pub agents: &'a [AgentInfo],
     pub projects: &'a [Project],
     pub quick_chat_dirs: &'a [String],
@@ -175,14 +181,16 @@ pub fn show_sidebar(ui: &mut Ui<'_>, view: SidebarView<'_>) -> Option<SidebarAct
                 } else {
                     for hit in hits {
                         ui.key(&hit.thread.id, |ui| {
-                            if render_thread_row(
+                            if let Some(a) = render_thread_row(
                                 ui,
                                 &hit.thread,
                                 view.active_thread_id == Some(hit.thread.id.as_str()),
                                 now,
                                 Some(&strip_mark_tags(&hit.snippet)),
+                                view.agents,
+                                view.can_manage_host,
                             ) {
-                                action = Some(SidebarAction::SelectThread(hit.thread.id.clone()));
+                                action = Some(a);
                             }
                         });
                     }
@@ -207,11 +215,12 @@ pub fn show_sidebar(ui: &mut Ui<'_>, view: SidebarView<'_>) -> Option<SidebarAct
                 .map(|p| normalize_path(&p.path))
                 .collect();
 
-            let visible_projects: Vec<&Project> = view
+            let mut visible_projects: Vec<&Project> = view
                 .projects
                 .iter()
                 .filter(|p| !p.hidden && !is_quick_chat(Some(&p.path), view.quick_chat_dirs))
                 .collect();
+            visible_projects.sort_by_key(|a| std::cmp::Reverse(a.pinned));
 
             let project_key_set: HashSet<String> = visible_projects
                 .iter()
@@ -276,14 +285,16 @@ pub fn show_sidebar(ui: &mut Ui<'_>, view: SidebarView<'_>) -> Option<SidebarAct
                     });
                 for th in &pinned_threads {
                     ui.key(("pin", &th.id), |ui| {
-                        if render_thread_row(
+                        if let Some(a) = render_thread_row(
                             ui,
                             th,
                             view.active_thread_id == Some(th.id.as_str()),
                             now,
                             None,
+                            view.agents,
+                            view.can_manage_host,
                         ) {
-                            action = Some(SidebarAction::SelectThread(th.id.clone()));
+                            action = Some(a);
                         }
                     });
                 }
@@ -380,12 +391,57 @@ pub fn show_sidebar(ui: &mut Ui<'_>, view: SidebarView<'_>) -> Option<SidebarAct
                                         .size(14)
                                         .text_color(theme.muted_foreground);
                                         ui.text(&proj.name).font_medium().truncate().w_fill();
+                                        if proj.pinned {
+                                            ui.icon(IconName::Pin)
+                                                .size(11)
+                                                .text_color(theme.muted_foreground);
+                                        }
                                         ui.text(proj_threads.len()).text_sm().muted();
                                     });
                                 if header_resp.clicked() {
                                     action =
                                         Some(SidebarAction::ToggleProjectCollapsed(key.clone()));
                                 }
+                                ui.context_menu(&header_resp).children(|ui| {
+                                    if ui
+                                        .menu_item(t!("sidebar-new-chat"))
+                                        .icon(IconName::Plus)
+                                        .disabled(!connected)
+                                        .clicked()
+                                    {
+                                        action =
+                                            Some(SidebarAction::NewThread(Some(proj.path.clone())));
+                                    }
+                                    let pin_lbl = if proj.pinned {
+                                        t!("sidebar-unpin-project")
+                                    } else {
+                                        t!("sidebar-pin-project")
+                                    };
+                                    if ui
+                                        .menu_item(pin_lbl)
+                                        .icon(if proj.pinned {
+                                            IconName::PinOff
+                                        } else {
+                                            IconName::Pin
+                                        })
+                                        .clicked()
+                                    {
+                                        action = Some(SidebarAction::TogglePinProject(
+                                            proj.path.clone(),
+                                            !proj.pinned,
+                                        ));
+                                    }
+                                    if !proj_threads.is_empty()
+                                        && ui
+                                            .menu_item(t!("sidebar-archive-all-project"))
+                                            .icon(IconName::Archive)
+                                            .clicked()
+                                    {
+                                        action = Some(SidebarAction::ArchiveProjectThreads(
+                                            proj.path.clone(),
+                                        ));
+                                    }
+                                });
                                 if ui
                                     .button(t!("sidebar-new-chat"))
                                     .icon(IconName::Plus)
@@ -405,15 +461,16 @@ pub fn show_sidebar(ui: &mut Ui<'_>, view: SidebarView<'_>) -> Option<SidebarAct
                             ui.column().w_fill().pl(12).gap(1).children(|ui| {
                                 for th in proj_threads {
                                     ui.key(&th.id, |ui| {
-                                        if render_thread_row(
+                                        if let Some(a) = render_thread_row(
                                             ui,
                                             th,
                                             view.active_thread_id == Some(th.id.as_str()),
                                             now,
                                             None,
+                                            view.agents,
+                                            view.can_manage_host,
                                         ) {
-                                            action =
-                                                Some(SidebarAction::SelectThread(th.id.clone()));
+                                            action = Some(a);
                                         }
                                     });
                                 }
@@ -465,14 +522,16 @@ pub fn show_sidebar(ui: &mut Ui<'_>, view: SidebarView<'_>) -> Option<SidebarAct
                 ui.column().w_fill().gap(1).children(|ui| {
                     for th in &quick_threads {
                         ui.key(&th.id, |ui| {
-                            if render_thread_row(
+                            if let Some(a) = render_thread_row(
                                 ui,
                                 th,
                                 view.active_thread_id == Some(th.id.as_str()),
                                 now,
                                 None,
+                                view.agents,
+                                view.can_manage_host,
                             ) {
-                                action = Some(SidebarAction::SelectThread(th.id.clone()));
+                                action = Some(a);
                             }
                         });
                     }
@@ -659,7 +718,9 @@ fn render_thread_row(
     selected: bool,
     now: i64,
     snippet: Option<&str>,
-) -> bool {
+    agents: &[AgentInfo],
+    can_manage_host: bool,
+) -> Option<SidebarAction> {
     let theme = ui.theme();
     let sem = semantics(&theme);
     let bg = if selected {
@@ -721,7 +782,82 @@ fn render_thread_row(
             }
         });
 
-    resp.clicked()
+    let mut row_action = if resp.clicked() {
+        Some(SidebarAction::SelectThread(thread.id.clone()))
+    } else {
+        None
+    };
+
+    ui.context_menu(&resp).children(|ui| {
+        let pin_label = if thread.pinned {
+            t!("header-unpin")
+        } else {
+            t!("header-pin")
+        };
+        if ui
+            .menu_item(pin_label)
+            .icon(if thread.pinned {
+                IconName::PinOff
+            } else {
+                IconName::Pin
+            })
+            .clicked()
+        {
+            row_action = Some(SidebarAction::TogglePinThread(
+                thread.id.clone(),
+                !thread.pinned,
+            ));
+        }
+
+        let archive_label = if thread.archived {
+            t!("header-restore")
+        } else {
+            t!("header-archive")
+        };
+        if ui
+            .menu_item(archive_label)
+            .icon(IconName::Archive)
+            .clicked()
+        {
+            row_action = Some(SidebarAction::ToggleArchiveThread(
+                thread.id.clone(),
+                !thread.archived,
+            ));
+        }
+
+        ui.menu_separator();
+        if ui
+            .menu_item(t!("thread-copy-id"))
+            .icon(IconName::Copy)
+            .clicked()
+        {
+            ui.copy_text(&thread.native_id);
+            ui.toast(t!("thread-copied-id"));
+        }
+
+        if can_manage_host {
+            let agent = agents.iter().find(|a| a.id == thread.agent_id);
+            let agent_name = agent
+                .map(|a| a.name.as_str())
+                .unwrap_or(thread.agent_id.as_str());
+            let can_delete = agent.is_some_and(|a| a.capabilities.session_management.delete);
+            ui.menu_separator();
+            let mut del_item = ui
+                .menu_item(t!("thread-delete"))
+                .icon(IconName::Trash)
+                .danger()
+                .disabled(!can_delete);
+            if !can_delete {
+                del_item =
+                    del_item.description(t!("thread-delete-unsupported", agent = agent_name));
+            }
+            if del_item.clicked() {
+                row_action = Some(SidebarAction::DeleteThread(Box::new(thread.clone())));
+            }
+        }
+    });
+
+    row_action
 }
 
 fn strip_mark_tags(input: &str) -> String {

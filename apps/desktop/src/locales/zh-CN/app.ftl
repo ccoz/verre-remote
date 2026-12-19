@@ -295,3 +295,41 @@ side-empty = 回答会用到这个对话的上下文，但不会写进对话。
 side-command = 旁问一句，不打断当前任务
 side-text-only = 旁问只支持文字。
 side-unsupported = 当前会话或 Agent 不支持旁问。
+
+# 输入框上下文占用与斜杠指令补全
+composer-context-short = 上下文
+composer-context-used = 上下文：已用 { $n }%
+composer-context-tokens = { $used } / { $window } tokens
+composer-commands-header = 斜杠指令
+
+# 会话内查找与运行提示
+find-placeholder = 在会话中查找
+find-previous = 上一个匹配
+find-next = 下一个匹配
+find-close = 关闭查找
+find-no-results = 无结果
+timeline-working = 正在处理…
+
+# 会话菜单完善、Markdown 导出与永久删除
+thread-open-parent = 打开父会话
+thread-copy-resume = 复制续接命令
+thread-copied-resume = 已复制续接命令
+thread-copy-markdown = 复制为 Markdown
+thread-copied-markdown = 已复制为 Markdown
+thread-export-markdown = 导出为 Markdown
+thread-exported-markdown = 已导出至 { $path }
+thread-export-failed = 导出 Markdown 失败：{ $error }
+thread-copy-id = 复制会话 ID
+thread-copied-id = 已复制会话 ID
+thread-delete = 删除对话…
+thread-delete-unsupported = { $agent } 没有删除单个对话的功能
+thread-delete-title = 永久删除这个对话？
+thread-delete-body = { $agent } 会从它自己的记录里删除这个对话，{ $agent } 里也看不到了。Verre 同时清掉它的搜索记录、草稿、名字和诊断记录。项目里的文件不受影响。
+thread-delete-children = 还会永久删除 { $count } 个关联的后台子会话，并清除它们的草稿。
+thread-delete-confirm = 删除
+thread-deleted = 已删除对话
+sidebar-pin-project = 置顶项目
+sidebar-unpin-project = 取消置顶项目
+sidebar-archive-all-project = 归档此项目全部会话
+action-retry = 重试
+action-loading = 加载中…

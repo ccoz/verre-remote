@@ -8,7 +8,7 @@ use cpui::{
 };
 use verre_proto::{
     AgentInfo, ConfigCategory, ConfigChoice, ConfigOption, ContentBlock, MentionTarget,
-    QueuedMessage, RateLimit, SlashCommand, ThreadStatus,
+    QueuedMessage, RateLimit, SlashCommand, ThreadStatus, ThreadUsage,
 };
 
 use crate::theme::{semantics, SemanticColors};
@@ -155,6 +155,7 @@ pub struct ComposerView<'a> {
     pub needs_session_for_options: bool,
     pub commands: &'a [SlashCommand],
     pub queue: &'a [QueuedMessage],
+    pub usage: Option<&'a ThreadUsage>,
     pub rate_limits: &'a [RateLimit],
     pub has_cwd: bool,
 }
@@ -643,11 +644,90 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
                     return;
                 }
 
-                if let Some(unknown_cmd) =
-                    unrecognized_slash_command(&view.state.draft, view.commands)
-                {
-                    ui.alert(t!("composer-unknown-command", name = unknown_cmd))
-                        .warning();
+                let slash_matches: Vec<&SlashCommand> = if !view.commands.is_empty() {
+                    if let Some(q) = slash_command_query(&view.state.draft) {
+                        let q_lower = q.to_lowercase();
+                        view.commands
+                            .iter()
+                            .filter(|c| {
+                                q_lower.is_empty()
+                                    || c.name.to_lowercase().contains(&q_lower)
+                                    || c.description
+                                        .as_deref()
+                                        .is_some_and(|d| d.to_lowercase().contains(&q_lower))
+                            })
+                            .take(8)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+                let completing_slash = !slash_matches.is_empty();
+
+                if !completing_slash {
+                    if let Some(unknown_cmd) =
+                        unrecognized_slash_command(&view.state.draft, view.commands)
+                    {
+                        ui.alert(t!("composer-unknown-command", name = unknown_cmd))
+                            .warning();
+                    }
+                }
+
+                if completing_slash {
+                    ui.column()
+                        .w_fill()
+                        .p(6)
+                        .gap(2)
+                        .bg_surface()
+                        .bordered()
+                        .rounded(12)
+                        .children(|ui| {
+                            ui.row().w_fill().px(6).py(2).items_center().children(|ui| {
+                                ui.text(t!("composer-commands-header"))
+                                    .text_sm()
+                                    .muted()
+                                    .font_medium();
+                            });
+                            for cmd in slash_matches {
+                                ui.key(("cmd", &cmd.name), |ui| {
+                                    let (_, resp) = ui
+                                        .row()
+                                        .w_fill()
+                                        .min_w(0)
+                                        .px(8)
+                                        .py(5)
+                                        .gap(8)
+                                        .rounded(6)
+                                        .items_center()
+                                        .hover(|s| s.bg(theme.muted))
+                                        .children_with_response(|ui| {
+                                            ui.text(format!("/{}", cmd.name))
+                                                .mono()
+                                                .text_sm()
+                                                .font_medium();
+                                            if let Some(hint) = cmd
+                                                .input_hint
+                                                .as_deref()
+                                                .filter(|s| !s.trim().is_empty())
+                                            {
+                                                ui.text(hint).mono().text_sm().muted();
+                                            }
+                                            if let Some(desc) = cmd
+                                                .description
+                                                .as_deref()
+                                                .filter(|s| !s.trim().is_empty())
+                                            {
+                                                ui.text(desc).text_sm().muted().truncate().w_fill();
+                                            }
+                                        });
+                                    if resp.clicked() {
+                                        view.state.draft = format!("/{} ", cmd.name);
+                                    }
+                                });
+                            }
+                        });
                 }
 
                 if let Some(query) = view.state.active_at_query.clone() {
@@ -1110,8 +1190,10 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
                             });
                     });
 
-                // Bottom-right rate-limit footer strip (exact match: `Gemini 7d ━━━─ 54%  Gemini 5h ━━━━ 92%`)
-                if !view.rate_limits.is_empty() {
+                // Bottom-right context % meter + rate-limit footer strip (exact Verre layout:
+                // `[◯ 上下文 18%]  Gemini 7d ━━━─ 54%  Gemini 5h ━━━━ 92%`)
+                let context_stats = context_meter_stats(view.usage);
+                if context_stats.is_some() || !view.rate_limits.is_empty() {
                     let all_labels: Vec<&str> =
                         view.rate_limits.iter().map(|r| r.label.as_str()).collect();
                     let shown = headline_limits(view.rate_limits);
@@ -1123,6 +1205,73 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
                         .items_center()
                         .children(|ui| {
                             ui.spacer();
+                            if let Some((used_tokens, window_tokens, percent)) = context_stats {
+                                let ratio =
+                                    (used_tokens as f32 / window_tokens as f32).clamp(0.0, 1.0);
+                                let track_ring = theme.muted_foreground.alpha(0.28);
+                                let (ring_color, val_color) = if percent >= 90 {
+                                    (theme.danger, theme.danger)
+                                } else if percent >= 80 {
+                                    (theme.warning, sem.warning_fg)
+                                } else {
+                                    (theme.muted_foreground, theme.foreground.alpha(0.84))
+                                };
+                                let (_, ctx_resp) =
+                                    ui.row().gap(5).items_center().children_with_response(|ui| {
+                                        ui.canvas(14, 14).paint(move |p| {
+                                            let (w, h) = p.size();
+                                            let cx = w * 0.5;
+                                            let cy = h * 0.5;
+                                            let r = (w.min(h) * 0.5 - 1.5).max(3.0);
+                                            let sw = 2.1;
+                                            p.circle((cx, cy), r, sw, track_ring);
+                                            if ratio > 0.0 {
+                                                let sweep = ratio * std::f32::consts::TAU;
+                                                let steps = ((24.0 * ratio).ceil() as usize).max(2);
+                                                let mut path = Path::new();
+                                                for i in 0..=steps {
+                                                    let angle = -std::f32::consts::FRAC_PI_2
+                                                        + sweep * (i as f32 / steps as f32);
+                                                    let x = cx + r * angle.cos();
+                                                    let y = cy + r * angle.sin();
+                                                    if i == 0 {
+                                                        path.move_to(x, y);
+                                                    } else {
+                                                        path.line_to(x, y);
+                                                    }
+                                                }
+                                                p.stroke_path(
+                                                    &path,
+                                                    StrokeStyle::new(sw)
+                                                        .cap(LineCap::Round)
+                                                        .join(LineJoin::Round),
+                                                    ring_color,
+                                                );
+                                            }
+                                        });
+                                        ui.text(t!("composer-context-short")).text_sm().muted();
+                                        ui.text(format!("{percent}%"))
+                                            .text_sm()
+                                            .font_medium()
+                                            .text_color(val_color);
+                                    });
+                                let used_fmt = format_tokens(used_tokens);
+                                let win_fmt = format_tokens(window_tokens);
+                                ui.tooltip_with(
+                                    &ctx_resp,
+                                    format!(
+                                        "{} · {}",
+                                        t!("composer-context-used", n = percent),
+                                        t!(
+                                            "composer-context-tokens",
+                                            used = used_fmt.as_str(),
+                                            window = win_fmt.as_str()
+                                        ),
+                                    ),
+                                )
+                                .side(Side::Top);
+                            }
+
                             for (idx, rl) in shown.into_iter().enumerate() {
                                 ui.key(("rl", idx), |ui| {
                                     let used = rl.used_percent.clamp(0.0, 100.0);
@@ -1479,4 +1628,56 @@ fn replace_trailing_at(draft: &mut String, replacement: &str) {
         draft.push_str(replacement);
         draft.push(' ');
     }
+}
+
+/// Computes `(used_tokens, context_window, percent_0_to_100)` from `ThreadUsage`,
+/// matching native Verre's `ContextMeter`.
+pub fn context_meter_stats(usage: Option<&ThreadUsage>) -> Option<(u64, u64, u32)> {
+    let usage = usage?;
+    let used = usage
+        .last_turn
+        .as_ref()
+        .and_then(|t| t.context_used.or(t.input))?;
+    let window = usage
+        .last_turn
+        .as_ref()
+        .and_then(|t| t.context_window)
+        .or_else(|| usage.total.as_ref().and_then(|t| t.context_window))?;
+    if used == 0 || window == 0 {
+        return None;
+    }
+    let ratio = (used as f64 / window as f64).clamp(0.0, 1.0);
+    let percent = (ratio * 100.0).round() as u32;
+    Some((used, window, percent))
+}
+
+/// Formats a token count cleanly (e.g. `420`, `14.6k`, `272k`, `1.0M`), matching Verre's `formatTokens`.
+pub fn format_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        let m = n as f64 / 1_000_000.0;
+        if m >= 10.0 {
+            format!("{m:.0}M")
+        } else {
+            format!("{m:.1}M")
+        }
+    } else if n >= 1_000 {
+        let k = n as f64 / 1_000.0;
+        if k >= 100.0 {
+            format!("{k:.0}k")
+        } else {
+            format!("{k:.1}k")
+        }
+    } else {
+        n.to_string()
+    }
+}
+
+/// Returns the partial slash-command query while the user is typing a leading `/command` token.
+pub fn slash_command_query(draft: &str) -> Option<&str> {
+    let trimmed = draft.trim_start();
+    let rest = trimmed.strip_prefix('/')?;
+    if rest.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(rest)
 }

@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use cpui::{t, App, AppControl, Appearance, Bitmap, IconName, Options, Shortcut, Side, Ui, Window};
+use cpui::{
+    t, App, AppControl, Appearance, Bitmap, FileDialog, FileDialogOutcome, IconName, Options,
+    Shortcut, Side, Ui, Window,
+};
 use cpui_desktop::{SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 use cpui_notify::{Notification, Notifications};
 use verre_client::{AlertKind, ConnectionState, ThreadTimeline};
@@ -28,12 +31,25 @@ use crate::{
         short_path,
         sidebar::{show_sidebar, SidebarAction, SidebarView},
         status_label,
-        timeline::{show_timeline, QuestionDrafts, TimelineAction, TimelineScrollState},
+        timeline::{
+            format_resume_command, format_thread_as_markdown, show_timeline, QuestionDrafts,
+            ThreadFindState, TimelineAction, TimelineScrollState,
+        },
     },
 };
 
 const EDIT_MESSAGE_DIALOG_KEY: &str = "edit-message-dialog";
 const REWIND_FILES_DIALOG_KEY: &str = "rewind-files-dialog";
+const DELETE_THREAD_DIALOG_KEY: &str = "delete-thread-dialog";
+const EXPORT_MARKDOWN_DIALOG_KEY: &str = "export-markdown-file";
+
+#[derive(Debug, Clone)]
+struct PendingDeleteDialog {
+    thread: ThreadSummary,
+    children: Option<Vec<String>>,
+    error: Option<String>,
+    deleting: bool,
+}
 
 #[derive(Debug, Clone)]
 struct PendingEditDialog {
@@ -103,6 +119,7 @@ pub struct VerreRemoteApp {
     pub(crate) composer: ComposerState,
     pub(crate) question_drafts: QuestionDrafts,
     pub(crate) timeline_scroll: TimelineScrollState,
+    pub(crate) thread_find: ThreadFindState,
     pub(crate) drawer: DrawerState,
     pub(crate) pair_form: PairFormState,
     pub(crate) settings_state: SettingsState,
@@ -119,8 +136,12 @@ pub struct VerreRemoteApp {
     pending_close_edit_dialog: bool,
     pending_open_rewind_dialog: bool,
     pending_close_rewind_dialog: bool,
+    pending_open_delete_dialog: bool,
+    pending_close_delete_dialog: bool,
     pending_edit: Option<PendingEditDialog>,
     pending_rewind: Option<PendingRewindDialog>,
+    pending_delete: Option<PendingDeleteDialog>,
+    pending_export_markdown: Option<String>,
     last_visible: bool,
     window_minimized_or_hidden: bool,
     initial_connect_done: bool,
@@ -160,6 +181,7 @@ impl VerreRemoteApp {
             composer: ComposerState::default(),
             question_drafts: QuestionDrafts::default(),
             timeline_scroll: TimelineScrollState::default(),
+            thread_find: ThreadFindState::default(),
             drawer: DrawerState::default(),
             pair_form: PairFormState::default(),
             settings_state: SettingsState::default(),
@@ -172,8 +194,12 @@ impl VerreRemoteApp {
             pending_close_edit_dialog: false,
             pending_open_rewind_dialog: false,
             pending_close_rewind_dialog: false,
+            pending_open_delete_dialog: false,
+            pending_close_delete_dialog: false,
             pending_edit: None,
             pending_rewind: None,
+            pending_delete: None,
+            pending_export_markdown: None,
             last_visible: true,
             window_minimized_or_hidden: false,
             initial_connect_done: false,
@@ -211,6 +237,9 @@ impl VerreRemoteApp {
         self.renaming_thread_id = None;
         self.pending_edit = None;
         self.pending_rewind = None;
+        self.pending_delete = None;
+        self.pending_export_markdown = None;
+        self.thread_find = ThreadFindState::default();
     }
 
     fn drain_bridge(&mut self) {
@@ -521,6 +550,71 @@ impl VerreRemoteApp {
                 } => {
                     self.drawer
                         .settle_side_question(&thread_id, question_id, result);
+                }
+                BridgeEvent::ThreadFindResults {
+                    thread_id,
+                    query,
+                    result,
+                } => {
+                    if self.thread_find.thread_id.as_deref() == Some(thread_id.as_str())
+                        && self.thread_find.last_queried == query
+                    {
+                        self.thread_find.loading = false;
+                        match result {
+                            Ok(matches) => {
+                                self.thread_find.matches = matches;
+                                self.thread_find.active_index = 0;
+                                self.thread_find.error = None;
+                            }
+                            Err(err) => {
+                                self.thread_find.matches.clear();
+                                self.thread_find.error = Some(err);
+                            }
+                        }
+                    }
+                }
+                BridgeEvent::ThreadDeletePreviewLoaded { thread_id, result } => {
+                    if let Some(del) = self.pending_delete.as_mut() {
+                        if del.thread.id == thread_id {
+                            match result {
+                                Ok(ids) => {
+                                    del.children = Some(ids);
+                                    del.error = None;
+                                }
+                                Err(err) => {
+                                    del.error = Some(err);
+                                }
+                            }
+                        }
+                    }
+                }
+                BridgeEvent::ThreadDeleted {
+                    host_id,
+                    thread_id,
+                    result,
+                } => {
+                    if Some(host_id.as_str()) != active_id.as_deref() {
+                        continue;
+                    }
+                    match result {
+                        Ok(()) => {
+                            self.threads.retain(|t| t.id != thread_id);
+                            self.timelines.remove(&thread_id);
+                            if self.active_thread_id.as_deref() == Some(thread_id.as_str()) {
+                                self.active_thread_id = None;
+                            }
+                            self.pending_delete = None;
+                            self.pending_close_delete_dialog = true;
+                            self.pending_toasts
+                                .push((false, t!("thread-deleted").to_string()));
+                        }
+                        Err(err) => {
+                            if let Some(del) = self.pending_delete.as_mut() {
+                                del.deleting = false;
+                                del.error = Some(err);
+                            }
+                        }
+                    }
                 }
                 BridgeEvent::SearchResults { query, result } => {
                     if self.search_query.trim() == query {
@@ -1060,6 +1154,31 @@ impl VerreRemoteApp {
                                 );
                             }
                             ui.menu_separator();
+                            if ui
+                                .menu_item(t!("find-placeholder"))
+                                .icon(IconName::Search)
+                                .clicked()
+                            {
+                                self.thread_find.open_for_thread(&thread.id);
+                            }
+                            if thread.resumable {
+                                if let Some(cmd) = thread_agent
+                                    .as_ref()
+                                    .and_then(|a| {
+                                        a.capabilities.session_management.resume_command.as_deref()
+                                    })
+                                    .and_then(|tpl| format_resume_command(tpl, &thread.native_id))
+                                {
+                                    if ui
+                                        .menu_item(t!("thread-copy-resume"))
+                                        .icon(IconName::Terminal)
+                                        .clicked()
+                                    {
+                                        ui.copy_text(&cmd);
+                                        ui.toast(t!("thread-copied-resume"));
+                                    }
+                                }
+                            }
                             if can_fork_whole
                                 && ui
                                     .menu_item(t!("thread-fork"))
@@ -1084,6 +1203,79 @@ impl VerreRemoteApp {
                             {
                                 self.toggle_drawer_tab(DrawerTab::Raw);
                             }
+                            if let Some(parent) = thread.parent.as_ref() {
+                                if ui
+                                    .menu_item(t!("thread-open-parent"))
+                                    .icon(IconName::ArrowUp)
+                                    .clicked()
+                                {
+                                    let pid = parent.thread_id.clone();
+                                    self.active_thread_id = Some(pid.clone());
+                                    self.bridge.open_thread(pid);
+                                }
+                            }
+
+                            if let Some(tl) = self.timelines.get(&thread.id) {
+                                if !tl.items.is_empty() {
+                                    let agent_name = thread_agent
+                                        .as_ref()
+                                        .map(|a| a.name.as_str())
+                                        .unwrap_or(thread.agent_id.as_str());
+                                    ui.menu_separator();
+                                    if ui
+                                        .menu_item(t!("thread-copy-markdown"))
+                                        .icon(IconName::Copy)
+                                        .clicked()
+                                    {
+                                        let md = format_thread_as_markdown(tl, agent_name);
+                                        ui.copy_text(&md);
+                                        ui.toast(t!("thread-copied-markdown"));
+                                    }
+                                    if ui
+                                        .menu_item(t!("thread-export-markdown"))
+                                        .icon(IconName::DownloadLine)
+                                        .clicked()
+                                    {
+                                        let md = format_thread_as_markdown(tl, agent_name);
+                                        let safe_title: String = thread
+                                            .title
+                                            .trim()
+                                            .chars()
+                                            .map(|c| {
+                                                if c.is_alphanumeric() || c == '-' || c == '_' {
+                                                    c
+                                                } else {
+                                                    '-'
+                                                }
+                                            })
+                                            .take(48)
+                                            .collect();
+                                        let fname = if safe_title.trim_matches('-').is_empty() {
+                                            "conversation.md".to_owned()
+                                        } else {
+                                            format!("{}.md", safe_title.trim_matches('-'))
+                                        };
+                                        self.pending_export_markdown = Some(md);
+                                        ui.show_file_dialog(
+                                            EXPORT_MARKDOWN_DIALOG_KEY,
+                                            FileDialog::save_file()
+                                                .title(t!("thread-export-markdown").to_string())
+                                                .file_name(fname)
+                                                .filter("Markdown", &["md"]),
+                                        );
+                                    }
+                                }
+                            }
+
+                            ui.menu_separator();
+                            if ui
+                                .menu_item(t!("thread-copy-id"))
+                                .icon(IconName::Copy)
+                                .clicked()
+                            {
+                                ui.copy_text(&thread.native_id);
+                                ui.toast(t!("thread-copied-id"));
+                            }
                             if thread.live
                                 && ui
                                     .menu_item(t!("header-release"))
@@ -1099,6 +1291,30 @@ impl VerreRemoteApp {
                                     .clicked()
                                 {
                                     self.bridge.acknowledge_failure(thread.id.clone(), fail_id);
+                                }
+                            }
+                            if self.app_info.as_ref().is_some_and(|i| i.manage_host) {
+                                let agent_name = thread_agent
+                                    .as_ref()
+                                    .map(|a| a.name.as_str())
+                                    .unwrap_or(thread.agent_id.as_str());
+                                let can_delete = thread_agent
+                                    .as_ref()
+                                    .is_some_and(|a| a.capabilities.session_management.delete);
+                                ui.menu_separator();
+                                let mut del_item = ui
+                                    .menu_item(t!("thread-delete"))
+                                    .icon(IconName::Trash)
+                                    .danger()
+                                    .disabled(!can_delete);
+                                if !can_delete {
+                                    del_item = del_item.description(t!(
+                                        "thread-delete-unsupported",
+                                        agent = agent_name
+                                    ));
+                                }
+                                if del_item.clicked() {
+                                    self.open_delete_thread_dialog(thread.clone());
                                 }
                             }
                         });
@@ -1251,6 +1467,7 @@ impl VerreRemoteApp {
                             &self.agents,
                             &mut self.question_drafts,
                             &mut self.timeline_scroll,
+                            &mut self.thread_find,
                         ) {
                             match tl_action {
                                 TimelineAction::LoadOlder => {
@@ -1323,6 +1540,9 @@ impl VerreRemoteApp {
                                         );
                                     }
                                 }
+                                TimelineAction::FindQuery(query) => {
+                                    self.bridge.find_in_thread(tid.clone(), query);
+                                }
                             }
                         }
 
@@ -1330,13 +1550,15 @@ impl VerreRemoteApp {
                             .agents
                             .iter()
                             .find(|a| a.id == timeline.thread.agent_id);
-                        let rate_limits: &[RateLimit] = if !timeline.usage.rate_limits.is_empty() {
-                            &timeline.usage.rate_limits
-                        } else if let Some(a) = agent {
-                            &a.rate_limits
-                        } else {
-                            &[]
-                        };
+                        let external_limits = agent.is_some_and(|a| a.rate_limits_external);
+                        let rate_limits: &[RateLimit] =
+                            if !external_limits && !timeline.usage.rate_limits.is_empty() {
+                                &timeline.usage.rate_limits
+                            } else if let Some(a) = agent {
+                                &a.rate_limits
+                            } else {
+                                &[]
+                            };
                         let can_side_cmd = timeline.thread.resumable
                             && agent.is_some_and(|a| a.capabilities.side_question)
                             && !timeline.commands.iter().any(|c| c.name == "btw");
@@ -1369,6 +1591,7 @@ impl VerreRemoteApp {
                                 needs_session_for_options: false,
                                 commands: effective_commands,
                                 queue: &timeline.queue,
+                                usage: Some(&timeline.usage),
                                 rate_limits,
                                 has_cwd: timeline.thread.cwd.is_some(),
                             },
@@ -1518,6 +1741,7 @@ impl VerreRemoteApp {
                 needs_session_for_options: self.new_thread.needs_session,
                 commands: &self.new_thread.commands,
                 queue: &[],
+                usage: None,
                 rate_limits,
                 has_cwd: !self.new_thread.cwd.is_empty(),
             },
@@ -2016,6 +2240,110 @@ impl VerreRemoteApp {
         }
         let _ = preview;
     }
+
+    fn open_delete_thread_dialog(&mut self, thread: ThreadSummary) {
+        let tid = thread.id.clone();
+        self.pending_delete = Some(PendingDeleteDialog {
+            thread,
+            children: None,
+            error: None,
+            deleting: false,
+        });
+        self.pending_open_delete_dialog = true;
+        self.bridge.delete_thread_preview(tid);
+    }
+
+    fn show_delete_thread_dialog(&mut self, ui: &mut Ui<'_>) {
+        let Some(snapshot) = self.pending_delete.clone() else {
+            return;
+        };
+        let agent_name = self
+            .agents
+            .iter()
+            .find(|a| a.id == snapshot.thread.agent_id)
+            .map(|a| a.name.as_str())
+            .unwrap_or(snapshot.thread.agent_id.as_str())
+            .to_owned();
+        let display_title = if snapshot.thread.title.trim().is_empty() {
+            t!("sidebar-untitled").to_string()
+        } else {
+            snapshot.thread.title.clone()
+        };
+
+        let mut cancel_clicked = false;
+        let mut retry_clicked = false;
+        let mut confirm_clicked = false;
+
+        ui.dialog(DELETE_THREAD_DIALOG_KEY)
+            .title(t!("thread-delete-title"))
+            .children(|ui| {
+                ui.column().w_fill().gap(12).children(|ui| {
+                    ui.text(format!("“{display_title}”")).font_medium().w_fill();
+                    ui.text(t!("thread-delete-body", agent = agent_name.as_str()))
+                        .text_sm()
+                        .muted()
+                        .w_fill();
+                    if let Some(children) = &snapshot.children {
+                        if !children.is_empty() {
+                            ui.alert(t!("thread-delete-children", count = children.len()))
+                                .warning();
+                        }
+                    }
+                    if let Some(err) = &snapshot.error {
+                        ui.alert(err).danger();
+                    }
+
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.spacer();
+                        if ui
+                            .button(t!("action-cancel"))
+                            .ghost()
+                            .disabled(snapshot.deleting)
+                            .clicked()
+                        {
+                            cancel_clicked = true;
+                        }
+                        if snapshot.error.is_some() {
+                            if ui.button(t!("action-retry")).primary().clicked() {
+                                retry_clicked = true;
+                            }
+                        } else {
+                            let label = if snapshot.children.is_some() {
+                                t!("thread-delete-confirm").to_string()
+                            } else {
+                                t!("action-loading").to_string()
+                            };
+                            if ui
+                                .button(&label)
+                                .danger()
+                                .disabled(snapshot.deleting || snapshot.children.is_none())
+                                .clicked()
+                            {
+                                confirm_clicked = true;
+                            }
+                        }
+                    });
+                });
+            });
+
+        if cancel_clicked {
+            self.pending_delete = None;
+            ui.close_dialog(DELETE_THREAD_DIALOG_KEY);
+        } else if retry_clicked {
+            if let Some(del) = self.pending_delete.as_mut() {
+                del.error = None;
+                del.children = None;
+            }
+            self.bridge.delete_thread_preview(snapshot.thread.id);
+        } else if confirm_clicked {
+            if let Some(children) = snapshot.children {
+                if let Some(del) = self.pending_delete.as_mut() {
+                    del.deleting = true;
+                }
+                self.bridge.delete_thread(snapshot.thread.id, children);
+            }
+        }
+    }
 }
 
 impl App for VerreRemoteApp {
@@ -2179,6 +2507,13 @@ impl App for VerreRemoteApp {
             self.sidebar_open = true;
             self.search_open = true;
         }
+        if ui.shortcut_pressed(Shortcut::command('f')) {
+            if let Some(tid) = self.active_thread_id.clone() {
+                if !self.creating_new_thread {
+                    self.thread_find.open_for_thread(&tid);
+                }
+            }
+        }
         if ui.shortcut_pressed(Shortcut::command(',')) {
             self.bridge.load_remote_status();
             ui.open_dialog(SETTINGS_DIALOG_KEY);
@@ -2206,6 +2541,36 @@ impl App for VerreRemoteApp {
         }
         if std::mem::take(&mut self.pending_close_rewind_dialog) {
             ui.close_dialog(REWIND_FILES_DIALOG_KEY);
+        }
+        if std::mem::take(&mut self.pending_open_delete_dialog) {
+            ui.open_dialog(DELETE_THREAD_DIALOG_KEY);
+        }
+        if std::mem::take(&mut self.pending_close_delete_dialog) {
+            ui.close_dialog(DELETE_THREAD_DIALOG_KEY);
+        }
+
+        // Complete pending Markdown export save dialog
+        if let Some(FileDialogOutcome::Chosen(paths)) =
+            ui.file_dialog_outcome(EXPORT_MARKDOWN_DIALOG_KEY)
+        {
+            if let (Some(dest), Some(md)) = (paths.first(), self.pending_export_markdown.take()) {
+                match std::fs::write(dest, md) {
+                    Ok(()) => {
+                        let p = dest.display().to_string();
+                        self.pending_toasts.push((
+                            false,
+                            t!("thread-exported-markdown", path = p.as_str()).to_string(),
+                        ));
+                    }
+                    Err(err) => {
+                        let e = err.to_string();
+                        self.pending_toasts.push((
+                            true,
+                            t!("thread-export-failed", error = e.as_str()).to_string(),
+                        ));
+                    }
+                }
+            }
         }
 
         for (danger, msg) in std::mem::take(&mut self.pending_toasts) {
@@ -2236,12 +2601,14 @@ impl App for VerreRemoteApp {
                 .min_rest(420)
                 .first(|ui| {
                     let active_host = self.config_store.active_host().cloned();
+                    let can_manage_host = self.app_info.as_ref().is_some_and(|i| i.manage_host);
                     sidebar_action = show_sidebar(
                         ui,
                         SidebarView {
                             hosts: &self.config_store.config.hosts,
                             active_host: active_host.as_ref(),
                             connection: &self.connection,
+                            can_manage_host,
                             agents: &self.agents,
                             projects: &self.projects,
                             quick_chat_dirs: &quick_dirs,
@@ -2310,6 +2677,21 @@ impl App for VerreRemoteApp {
                         self.collapsed_projects.insert(key);
                     }
                 }
+                SidebarAction::TogglePinThread(tid, pinned) => {
+                    self.bridge.update_thread(tid, None, None, Some(pinned));
+                }
+                SidebarAction::ToggleArchiveThread(tid, archived) => {
+                    self.bridge.update_thread(tid, None, Some(archived), None);
+                }
+                SidebarAction::DeleteThread(thread) => {
+                    self.open_delete_thread_dialog(*thread);
+                }
+                SidebarAction::TogglePinProject(path, pinned) => {
+                    self.bridge.update_project(path, Some(pinned), None);
+                }
+                SidebarAction::ArchiveProjectThreads(path) => {
+                    self.bridge.archive_project_threads(path);
+                }
             }
         }
 
@@ -2320,6 +2702,7 @@ impl App for VerreRemoteApp {
         // Modals
         self.show_edit_message_dialog(ui);
         self.show_rewind_files_dialog(ui);
+        self.show_delete_thread_dialog(ui);
         let hosts_snapshot = self.config_store.config.hosts.clone();
         let active_id_snapshot = self.config_store.config.active_host_id.clone();
         if let Some(act) = show_hosts_dialog(

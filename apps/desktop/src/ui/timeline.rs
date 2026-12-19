@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use cpui::{t, IconName, ScrollMetrics, Ui};
+use cpui::{t, IconName, Key, ScrollMetrics, Ui};
 use verre_client::ThreadTimeline;
 use verre_proto::{
-    AgentInfo, ContentBlock, InteractionRequest, Item, ItemKind, NoticeLevel, PermissionOptionKind,
-    PlanStatus, RequestBody, RequestResolution, StopReason, ThreadStatus, ThreadSummary, ToolCall,
-    ToolContent, ToolKind, ToolStatus,
+    rpc::ThreadFindMatch, AgentInfo, ContentBlock, InteractionRequest, Item, ItemKind, NoticeLevel,
+    PermissionOptionKind, PlanStatus, RequestBody, RequestResolution, StopReason, ThreadStatus,
+    ThreadSummary, ToolCall, ToolContent, ToolKind, ToolStatus,
 };
 
 use crate::{
@@ -25,6 +25,79 @@ pub struct QuestionDrafts {
     pub expanded_step_groups: HashSet<String>,
     /// Tracks which individual reasoning/tool rows inside a step-group are expanded (`item_id`).
     pub expanded_steps: HashSet<String>,
+}
+
+/// Manages in-thread find state (`Ctrl+F` / `threads.find`).
+#[derive(Debug, Default)]
+pub struct ThreadFindState {
+    pub open: bool,
+    pub thread_id: Option<String>,
+    pub query: String,
+    pub last_queried: String,
+    pub matches: Vec<ThreadFindMatch>,
+    pub active_index: usize,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub focus_requested: bool,
+}
+
+impl ThreadFindState {
+    pub fn reset_for_thread(&mut self, thread_id: &str) {
+        if self.thread_id.as_deref() == Some(thread_id) {
+            return;
+        }
+        self.thread_id = Some(thread_id.to_owned());
+        self.open = false;
+        self.query.clear();
+        self.last_queried.clear();
+        self.matches.clear();
+        self.active_index = 0;
+        self.loading = false;
+        self.error = None;
+        self.focus_requested = false;
+    }
+
+    pub fn open_for_thread(&mut self, thread_id: &str) {
+        if self.thread_id.as_deref() != Some(thread_id) {
+            self.reset_for_thread(thread_id);
+        }
+        self.open = true;
+        self.focus_requested = true;
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.focus_requested = false;
+    }
+
+    pub fn active_item_id(&self) -> Option<&str> {
+        if !self.open || self.matches.is_empty() {
+            return None;
+        }
+        self.matches
+            .get(self.active_index)
+            .map(|m| m.item_id.as_str())
+    }
+
+    pub fn matches_item(&self, item_id: &str) -> bool {
+        self.open && self.matches.iter().any(|m| m.item_id == item_id)
+    }
+
+    pub fn step_next(&mut self) {
+        if !self.matches.is_empty() {
+            self.active_index = (self.active_index + 1) % self.matches.len();
+        }
+    }
+
+    pub fn step_prev(&mut self) {
+        if !self.matches.is_empty() {
+            self.active_index = if self.active_index == 0 {
+                self.matches.len() - 1
+            } else {
+                self.active_index - 1
+            };
+        }
+    }
 }
 
 /// Distance from the top of the timeline (in logical px) at which older history automatically
@@ -128,6 +201,7 @@ pub enum TimelineAction {
     RequestRewindFiles {
         user_message_id: String,
     },
+    FindQuery(String),
 }
 
 struct TurnCapabilities<'a> {
@@ -304,10 +378,126 @@ pub fn show_timeline(
     agents: &[AgentInfo],
     drafts: &mut QuestionDrafts,
     scroll: &mut TimelineScrollState,
+    find: &mut ThreadFindState,
 ) -> Option<TimelineAction> {
     let mut action = None;
     let theme = ui.theme();
     scroll.reset_for_thread(&timeline.thread.id);
+    find.reset_for_thread(&timeline.thread.id);
+
+    // Floating in-thread find bar (`Ctrl+F` / `threads.find`), matching Verre's ThreadFindBar
+    if find.open {
+        if ui.key_pressed(Key::Escape) {
+            find.close();
+        } else {
+            ui.row()
+                .w_fill()
+                .px(24)
+                .pt(8)
+                .pb(2)
+                .justify_center()
+                .children(|ui| {
+                    ui.row().w_fill().max_w(760).justify_end().children(|ui| {
+                        ui.row()
+                            .px(10)
+                            .py(6)
+                            .gap(6)
+                            .items_center()
+                            .bg(theme.surface)
+                            .border(1.0, theme.border)
+                            .rounded(10)
+                            .shadow_sm()
+                            .children(|ui| {
+                                ui.icon(IconName::Search)
+                                    .size(13)
+                                    .text_color(theme.muted_foreground);
+                                let mut input = ui
+                                    .text_input(&mut find.query)
+                                    .placeholder(t!("find-placeholder"))
+                                    .small()
+                                    .clearable()
+                                    .w(220);
+                                if std::mem::take(&mut find.focus_requested) {
+                                    input = input.autofocus();
+                                }
+                                if input.submitted() {
+                                    find.step_next();
+                                }
+
+                                let trimmed = find.query.trim().to_owned();
+                                if trimmed != find.last_queried {
+                                    find.last_queried = trimmed.clone();
+                                    find.active_index = 0;
+                                    find.error = None;
+                                    if trimmed.is_empty() {
+                                        find.matches.clear();
+                                        find.loading = false;
+                                    } else {
+                                        find.loading = true;
+                                        action = Some(TimelineAction::FindQuery(trimmed));
+                                    }
+                                }
+
+                                if find.loading {
+                                    ui.spinner().size(12);
+                                } else if let Some(err) = &find.error {
+                                    ui.text(err).text_sm().text_color(theme.danger).truncate();
+                                } else if !find.query.trim().is_empty() {
+                                    if find.matches.is_empty() {
+                                        ui.text(t!("find-no-results")).text_sm().muted();
+                                    } else {
+                                        ui.text(format!(
+                                            "{} / {}",
+                                            find.active_index + 1,
+                                            find.matches.len()
+                                        ))
+                                        .mono()
+                                        .text_sm()
+                                        .muted();
+                                    }
+                                }
+
+                                let no_matches = find.matches.is_empty();
+                                if ui
+                                    .button(t!("find-previous"))
+                                    .icon(IconName::ChevronUp)
+                                    .icon_only()
+                                    .tooltip(t!("find-previous"))
+                                    .small()
+                                    .ghost()
+                                    .disabled(no_matches)
+                                    .clicked()
+                                {
+                                    find.step_prev();
+                                }
+                                if ui
+                                    .button(t!("find-next"))
+                                    .icon(IconName::ChevronDown)
+                                    .icon_only()
+                                    .tooltip(t!("find-next"))
+                                    .small()
+                                    .ghost()
+                                    .disabled(no_matches)
+                                    .clicked()
+                                {
+                                    find.step_next();
+                                }
+                                if ui
+                                    .button(t!("find-close"))
+                                    .icon(IconName::Close)
+                                    .icon_only()
+                                    .tooltip(t!("find-close"))
+                                    .small()
+                                    .ghost()
+                                    .clicked()
+                                {
+                                    find.close();
+                                }
+                            });
+                    });
+                });
+        }
+    }
 
     let oldest_ordinal = timeline.oldest_ordinal();
     let older_prepended = matches!(
@@ -427,10 +617,17 @@ pub fn show_timeline(
                             .children(|_| {});
                     }
 
+                    let active_find_id = find.active_item_id().map(ToOwned::to_owned);
+
                     for block in blocks {
                         match block {
                             TimelineBlock::StepGroup(steps) => {
                                 let group_key = steps[0].id.clone();
+                                if let Some(target_id) = active_find_id.as_deref() {
+                                    if steps.iter().any(|s| s.id == target_id) {
+                                        drafts.expanded_step_groups.insert(group_key.clone());
+                                    }
+                                }
                                 ui.key(("steps", &group_key), |ui| {
                                     if let Some(a) =
                                         render_step_group(ui, &group_key, &steps, drafts)
@@ -449,21 +646,90 @@ pub fn show_timeline(
                                 });
                             }
                             TimelineBlock::AgentTurn { message, turn_end } => {
+                                let is_active_match =
+                                    active_find_id.as_deref() == Some(message.id.as_str());
+                                let is_any_match = find.matches_item(&message.id);
                                 ui.key(&message.id, |ui| {
-                                    if let Some(a) = render_agent_turn(ui, message, turn_end, &caps)
+                                    if is_active_match || is_any_match {
+                                        let tint = if is_active_match {
+                                            theme.accent.alpha(0.10)
+                                        } else {
+                                            theme.accent.alpha(0.04)
+                                        };
+                                        ui.column().w_fill().p(8).bg(tint).rounded(10).children(
+                                            |ui| {
+                                                if let Some(a) =
+                                                    render_agent_turn(ui, message, turn_end, &caps)
+                                                {
+                                                    action = Some(a);
+                                                }
+                                            },
+                                        );
+                                    } else if let Some(a) =
+                                        render_agent_turn(ui, message, turn_end, &caps)
                                     {
                                         action = Some(a);
                                     }
                                 });
                             }
                             TimelineBlock::Single(item) => {
+                                let is_active_match =
+                                    active_find_id.as_deref() == Some(item.id.as_str());
+                                let is_any_match = find.matches_item(&item.id);
                                 ui.key(&item.id, |ui| {
-                                    if let Some(a) = render_single_item(ui, item, &caps, drafts) {
+                                    if is_active_match || is_any_match {
+                                        let tint = if is_active_match {
+                                            theme.accent.alpha(0.10)
+                                        } else {
+                                            theme.accent.alpha(0.04)
+                                        };
+                                        ui.column().w_fill().p(6).bg(tint).rounded(10).children(
+                                            |ui| {
+                                                if let Some(a) =
+                                                    render_single_item(ui, item, &caps, drafts)
+                                                {
+                                                    action = Some(a);
+                                                }
+                                            },
+                                        );
+                                    } else if let Some(a) =
+                                        render_single_item(ui, item, &caps, drafts)
+                                    {
                                         action = Some(a);
                                     }
                                 });
                             }
                         }
+                    }
+
+                    // Live "Working…" indicator when a turn is running without an active streaming item
+                    let last_end_pos = timeline
+                        .items
+                        .iter()
+                        .rposition(|i| matches!(i.kind, ItemKind::TurnEnd { .. }));
+                    let tail = match last_end_pos {
+                        Some(pos) => &timeline.items[pos + 1..],
+                        None => &timeline.items[..],
+                    };
+                    let has_visible_live = tail.iter().any(|item| match &item.kind {
+                        ItemKind::AgentMessage { streaming, .. }
+                        | ItemKind::Reasoning { streaming, .. } => *streaming,
+                        ItemKind::ToolCall(call) => {
+                            matches!(call.status, ToolStatus::Pending | ToolStatus::InProgress)
+                        }
+                        ItemKind::Request(req) => req.resolution.is_none(),
+                        _ => false,
+                    });
+                    if is_running && !has_visible_live {
+                        ui.row()
+                            .w_fill()
+                            .py(6)
+                            .gap(8)
+                            .items_center()
+                            .children(|ui| {
+                                ui.spinner().size(13);
+                                ui.text(t!("timeline-working")).text_sm().muted();
+                            });
                     }
                 });
             });
@@ -1719,4 +1985,73 @@ fn render_request(
         });
 
     action
+}
+
+/// Formats an open conversation cleanly as Markdown (matching Verre's copy/export Markdown).
+pub fn format_thread_as_markdown(timeline: &ThreadTimeline, agent_name: &str) -> String {
+    let mut out = String::new();
+    let title = timeline.thread.title.trim();
+    if !title.is_empty() {
+        out.push_str("# ");
+        out.push_str(title);
+        out.push_str("\n\n");
+    }
+    for item in &timeline.items {
+        match &item.kind {
+            ItemKind::UserMessage { content } => {
+                let mut parts = Vec::new();
+                for b in content {
+                    match b {
+                        ContentBlock::Text { text } if !text.trim().is_empty() => {
+                            parts.push(text.trim().to_owned());
+                        }
+                        ContentBlock::File { path, name } => {
+                            parts.push(format!("`@{}`", name.as_deref().unwrap_or(path.as_str())));
+                        }
+                        ContentBlock::Image { mime_type, .. } => {
+                            parts.push(format!("_[Image: {mime_type}]_"));
+                        }
+                        _ => {}
+                    }
+                }
+                if !parts.is_empty() {
+                    out.push_str("## User\n\n");
+                    out.push_str(&parts.join("\n\n"));
+                    out.push_str("\n\n");
+                }
+            }
+            ItemKind::AgentMessage { text, .. } if !text.trim().is_empty() => {
+                out.push_str("## ");
+                out.push_str(agent_name);
+                out.push_str("\n\n");
+                out.push_str(text.trim());
+                out.push_str("\n\n");
+            }
+            _ => {}
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+/// Formats an agent's native CLI resume command template (`["claude", "--resume", "{id}"]`)
+/// with shell-safe quoting for `native_id`.
+pub fn format_resume_command(template: &[String], native_id: &str) -> Option<String> {
+    if template.is_empty() || native_id.trim().is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = template
+        .iter()
+        .map(|arg| {
+            let replaced = arg.replace("{id}", native_id);
+            if replaced.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '@' | '=')
+            }) && !replaced.is_empty()
+            {
+                replaced
+            } else {
+                format!("'{}'", replaced.replace('\'', "'\\''"))
+            }
+        })
+        .collect();
+    Some(parts.join(" "))
 }

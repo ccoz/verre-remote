@@ -31,9 +31,12 @@ use crate::{
     app::VerreRemoteApp,
     hosts::{ConfigStore, HostProfile},
     i18n::{install_translations, translations, LanguagePref},
+    markdown::{parse_blocks, Block},
     ui::{
+        agent_icons::parse_svg_path,
         composer::{
-            is_danger_choice, partition_options, short_limit_label, unrecognized_slash_command,
+            is_danger_choice, partition_options, short_limit_label, show_composer,
+            unrecognized_slash_command, ComposerAction, ComposerState, ComposerView,
         },
         hosts_dialog::PairFormState,
         timeline::anchored_offset_after_prepend,
@@ -243,6 +246,125 @@ fn scroll_anchoring_preserves_viewport_position_on_prepend() {
         anchored_offset_after_prepend(120.0, 2000.0, 2000.0, 1300.0),
         None
     );
+}
+
+#[test]
+fn markdown_coalesces_cjk_text_and_parses_tables_strikethrough_and_nested_lists() {
+    let md = concat!(
+        "已完成本地校验，并自动发布 `v0.0.3` Release（[查看构建进度](https://example.com/run)）。\n\n",
+        "| Platform | Format |\n",
+        "| --- | --- |\n",
+        "| Windows | `.msi` |\n",
+        "| macOS | ~~`.zip`~~ `.dmg` |\n\n",
+        "- Parent\n",
+        "  - Child item"
+    );
+    let blocks = parse_blocks(md);
+
+    // First block is the paragraph with coalesced CJK prose around code + link
+    match &blocks[0] {
+        Block::Paragraph(spans) => {
+            assert_eq!(spans.len(), 5, "expected coalesced spans: {spans:#?}");
+            assert_eq!(spans[0].text, "已完成本地校验，并自动发布 ");
+            assert!(spans[1].code && spans[1].text == "v0.0.3");
+            assert_eq!(spans[2].text, " Release（");
+            assert_eq!(spans[3].text, "查看构建进度");
+            assert_eq!(spans[3].link.as_deref(), Some("https://example.com/run"));
+            assert_eq!(spans[4].text, "）。");
+        }
+        other => panic!("expected Paragraph, got {other:?}"),
+    }
+
+    // Second block is the parsed table with headers and rows (including strikethrough)
+    match &blocks[1] {
+        Block::Table { headers, rows } => {
+            assert_eq!(headers.len(), 2);
+            assert_eq!(rows.len(), 2);
+            assert!(rows[1][1].iter().any(|s| s.strikethrough && s.code));
+        }
+        other => panic!("expected Table, got {other:?}"),
+    }
+
+    // Nested list preserves depth 0 -> depth 1
+    assert!(matches!(&blocks[2], Block::ListItem { depth: 0, .. }));
+    assert!(matches!(&blocks[3], Block::ListItem { depth: 1, .. }));
+}
+
+#[test]
+fn verre_provider_icons_parse_and_decode_cleanly() {
+    let p = parse_svg_path(
+        "M5 11a7 7 0 0 1 14 0v8.6c0 .9-1.1 1.3-1.7.7L16 19Z",
+        (0.0, 0.0, 24.0, 24.0),
+        (16.0, 16.0),
+    );
+    assert!(!p.is_empty());
+    let bmp = cpui::Bitmap::from_png(include_bytes!("../assets/antigravity.png"));
+    assert!(bmp.is_ok(), "embedded Verre antigravity.png must decode");
+}
+
+#[test]
+fn composer_enter_sends_and_ctrl_enter_inserts_newline() {
+    let _guard = LANG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    install_translations();
+    cpui::i18n::set_language("en-US");
+
+    struct TestComposerApp {
+        state: ComposerState,
+        sent_count: usize,
+    }
+    impl cpui::App for TestComposerApp {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            let act = show_composer(
+                ui,
+                ComposerView {
+                    state: &mut self.state,
+                    agent: None,
+                    status: Some(ThreadStatus::Idle),
+                    resumable: true,
+                    connected: true,
+                    options: &[],
+                    selected_overrides: None,
+                    needs_session_for_options: false,
+                    commands: &[],
+                    queue: &[],
+                    rate_limits: &[],
+                    has_cwd: false,
+                },
+            );
+            if matches!(act, Some(ComposerAction::Send)) {
+                self.sent_count += 1;
+            }
+        }
+    }
+
+    let app = TestComposerApp {
+        state: ComposerState::default(),
+        sent_count: 0,
+    };
+    let mut harness = Harness::with(Setup::new().size(800, 300), app);
+    harness.click(Role::MultilineTextInput, "Message the remote agent…");
+    harness.frame();
+    assert!(harness.app.state.composer_focused);
+
+    harness.type_text("hello");
+    harness.frame();
+    assert_eq!(harness.app.state.draft, "hello");
+
+    // Ctrl+Enter inserts a newline and does NOT send
+    harness.shortcut(cpui::Shortcut::new(cpui::Key::Enter).ctrl());
+    harness.frame();
+    assert_eq!(harness.app.sent_count, 0);
+    assert_eq!(harness.app.state.draft, "hello\n");
+
+    harness.type_text("world");
+    harness.frame();
+    assert_eq!(harness.app.state.draft, "hello\nworld");
+
+    // Plain Enter sends the message without inserting a trailing newline
+    harness.shortcut(cpui::Shortcut::new(cpui::Key::Enter));
+    harness.frame();
+    assert_eq!(harness.app.sent_count, 1);
+    assert_eq!(harness.app.state.draft, "hello\nworld");
 }
 
 #[test]

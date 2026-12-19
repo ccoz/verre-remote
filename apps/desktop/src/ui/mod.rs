@@ -1,3 +1,4 @@
+pub mod agent_icons;
 pub mod composer;
 pub mod drawer;
 pub mod hosts_dialog;
@@ -5,7 +6,7 @@ pub mod settings_dialog;
 pub mod sidebar;
 pub mod timeline;
 
-use cpui::{Color, Rect, Ui};
+use cpui::{Rect, Ui};
 use verre_proto::ThreadStatus;
 
 /// Relative time string localized for Chinese and English (e.g. `1天`, `2小时`, `6m`).
@@ -109,61 +110,7 @@ pub fn draw_verre_mark(ui: &mut Ui<'_>, size: f32) {
     });
 }
 
-/// Renders a distinctive colored mini emblem per agent (Antigravity, Claude, Codex, Kiro, Devin, etc.).
+/// Renders the official Verre provider icon for every supported agent.
 pub fn draw_agent_badge(ui: &mut Ui<'_>, agent_id: &str, size: f32) {
-    let lower = agent_id.to_ascii_lowercase();
-    let (primary, secondary) = match lower.as_str() {
-        "antigravity" | "agy" => (Color::hex(0x3b82f6), Color::hex(0x06b6d4)),
-        "claude" | "claude-code" => (Color::hex(0xd97757), Color::hex(0xf59e0b)),
-        "codex" | "openai" => (Color::hex(0x10a37f), Color::hex(0x059669)),
-        "kiro" => (Color::hex(0x8b5cf6), Color::hex(0x6366f1)),
-        "devin" => (Color::hex(0x0ea5e9), Color::hex(0x38bdf8)),
-        "gemini" => (Color::hex(0x4285f4), Color::hex(0x9b72cb)),
-        "deepseek" | "dsh" => (Color::hex(0x4d6bfe), Color::hex(0x60a5fa)),
-        _ => (Color::hex(0x64748b), Color::hex(0x94a3b8)),
-    };
-    let is_chevron = matches!(lower.as_str(), "antigravity" | "agy" | "gemini");
-    ui.canvas(size, size).paint(move |p| {
-        let (w, h) = p.size();
-        if is_chevron {
-            // Sleek A-shaped dual-bar glyph reminiscent of Antigravity
-            let stroke = (w * 0.19).max(2.0);
-            p.rounded(
-                Rect::new(w * 0.18, h * 0.22, stroke, h * 0.62),
-                stroke / 2.0,
-                primary,
-            );
-            p.rounded(
-                Rect::new(w * 0.62, h * 0.22, stroke, h * 0.62),
-                stroke / 2.0,
-                secondary,
-            );
-            p.rounded(
-                Rect::new(w * 0.30, h * 0.14, w * 0.40, stroke),
-                stroke / 2.0,
-                primary,
-            );
-            p.rounded(
-                Rect::new(w * 0.26, h * 0.48, w * 0.48, stroke * 0.8),
-                stroke / 2.0,
-                secondary.alpha(0.85),
-            );
-        } else {
-            p.rounded(
-                Rect::new(w * 0.12, h * 0.12, w * 0.76, h * 0.76),
-                w * 0.26,
-                primary.alpha(0.22),
-            );
-            p.rounded(
-                Rect::new(w * 0.28, h * 0.28, w * 0.44, h * 0.44),
-                w * 0.22,
-                primary,
-            );
-            p.rounded(
-                Rect::new(w * 0.56, h * 0.20, w * 0.20, h * 0.20),
-                w * 0.10,
-                secondary,
-            );
-        }
-    });
+    agent_icons::draw_agent_icon(ui, agent_id, size);
 }

@@ -1,7 +1,7 @@
 name = "verre-remote"
 product-name = "Verre Remote"
 identifier = "io.verre.remote"
-version = "0.0.3"
+version = "0.0.4"
 description = "Lightweight cross-platform native CPUI remote client for Verre"
 long-description = "Control remote Verre coding agents directly over Tailscale Serve, HTTPS reverse proxy, or private LAN — zero WebView, zero Node, single native binary."
 authors = ["Verre Contributors"]

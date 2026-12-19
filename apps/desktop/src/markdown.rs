@@ -1,19 +1,30 @@
-use cpui::{t, IconName, Ui};
+use cpui::{t, FontWeight, IconName, Ui};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 use crate::theme::semantics;
 
-#[derive(Debug, Clone)]
-enum InlineSpan {
-    Text(String),
-    Bold(String),
-    Italic(String),
-    Code(String),
-    Link { text: String, url: String },
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InlineSpan {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub strikethrough: bool,
+    pub code: bool,
+    pub link: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-enum Block {
+impl InlineSpan {
+    fn same_style(&self, other: &Self) -> bool {
+        self.bold == other.bold
+            && self.italic == other.italic
+            && self.strikethrough == other.strikethrough
+            && self.code == other.code
+            && self.link == other.link
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Block {
     Heading {
         level: u8,
         spans: Vec<InlineSpan>,
@@ -25,13 +36,45 @@ enum Block {
     },
     Quote(Vec<InlineSpan>),
     ListItem {
+        depth: usize,
         marker: String,
         spans: Vec<InlineSpan>,
+    },
+    Table {
+        headers: Vec<Vec<InlineSpan>>,
+        rows: Vec<Vec<Vec<InlineSpan>>>,
     },
     Rule,
 }
 
-fn parse_blocks(markdown: &str) -> Vec<Block> {
+fn push_span(target: &mut Vec<InlineSpan>, span: InlineSpan) {
+    if span.text.is_empty() {
+        return;
+    }
+    // Coalesce consecutive identical runs (especially fragmented CJK punctuation from pulldown-cmark)
+    // so RichText never splits plain prose across redundant same-font seams.
+    if !span.code {
+        if let Some(last) = target.last_mut() {
+            if last.same_style(&span) {
+                last.text.push_str(&span.text);
+                return;
+            }
+        }
+    }
+    target.push(span);
+}
+
+#[derive(Default)]
+struct TableBuilder {
+    in_head: bool,
+    headers: Vec<Vec<InlineSpan>>,
+    rows: Vec<Vec<Vec<InlineSpan>>>,
+    current_row: Vec<Vec<InlineSpan>>,
+    in_cell: bool,
+    cell_spans: Vec<InlineSpan>,
+}
+
+pub(crate) fn parse_blocks(markdown: &str) -> Vec<Block> {
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     opts.insert(Options::ENABLE_TABLES);
@@ -40,20 +83,25 @@ fn parse_blocks(markdown: &str) -> Vec<Block> {
     let parser = Parser::new_ext(markdown, opts);
     let mut blocks = Vec::new();
     let mut current_spans: Vec<InlineSpan> = Vec::new();
-    let mut bold = false;
-    let mut italic = false;
+    let mut bold_depth = 0usize;
+    let mut italic_depth = 0usize;
+    let mut strike_depth = 0usize;
     let mut link_url: Option<String> = None;
+    let mut image_url: Option<String> = None;
+    let mut image_alt = String::new();
     let mut in_code_block: Option<(String, String)> = None;
     let mut in_heading: Option<u8> = None;
-    let mut in_quote = false;
+    let mut quote_depth = 0usize;
     let mut list_stack: Vec<Option<u64>> = Vec::new();
-    let mut in_list_item = false;
+    let mut item_depth = 0usize;
     let mut pending_marker = String::new();
+    let mut table: Option<TableBuilder> = None;
 
     let flush_spans = |spans: &mut Vec<InlineSpan>,
                        in_heading: Option<u8>,
-                       in_quote: bool,
-                       in_list_item: bool,
+                       quote_depth: usize,
+                       item_depth: usize,
+                       list_depth: usize,
                        pending_marker: &mut String,
                        blocks: &mut Vec<Block>| {
         if spans.is_empty() {
@@ -65,15 +113,16 @@ fn parse_blocks(markdown: &str) -> Vec<Block> {
                 level,
                 spans: taken,
             });
-        } else if in_quote {
+        } else if quote_depth > 0 {
             blocks.push(Block::Quote(taken));
-        } else if in_list_item {
+        } else if item_depth > 0 {
             let marker = if pending_marker.is_empty() {
                 "•".into()
             } else {
                 std::mem::take(pending_marker)
             };
             blocks.push(Block::ListItem {
+                depth: list_depth.saturating_sub(1),
                 marker,
                 spans: taken,
             });
@@ -84,12 +133,73 @@ fn parse_blocks(markdown: &str) -> Vec<Block> {
 
     for event in parser {
         match event {
+            Event::Start(Tag::Table(_)) => {
+                flush_spans(
+                    &mut current_spans,
+                    in_heading,
+                    quote_depth,
+                    item_depth,
+                    list_stack.len(),
+                    &mut pending_marker,
+                    &mut blocks,
+                );
+                table = Some(TableBuilder::default());
+            }
+            Event::End(TagEnd::Table) => {
+                if let Some(tb) = table.take() {
+                    if !tb.headers.is_empty() || !tb.rows.is_empty() {
+                        blocks.push(Block::Table {
+                            headers: tb.headers,
+                            rows: tb.rows,
+                        });
+                    }
+                }
+            }
+            Event::Start(Tag::TableHead) => {
+                if let Some(tb) = table.as_mut() {
+                    tb.in_head = true;
+                    tb.current_row.clear();
+                }
+            }
+            Event::End(TagEnd::TableHead) => {
+                if let Some(tb) = table.as_mut() {
+                    tb.headers = std::mem::take(&mut tb.current_row);
+                    tb.in_head = false;
+                }
+            }
+            Event::Start(Tag::TableRow) => {
+                if let Some(tb) = table.as_mut() {
+                    tb.current_row.clear();
+                }
+            }
+            Event::End(TagEnd::TableRow) => {
+                if let Some(tb) = table.as_mut() {
+                    let row = std::mem::take(&mut tb.current_row);
+                    if !row.is_empty() {
+                        tb.rows.push(row);
+                    }
+                }
+            }
+            Event::Start(Tag::TableCell) => {
+                if let Some(tb) = table.as_mut() {
+                    tb.in_cell = true;
+                    tb.cell_spans.clear();
+                }
+            }
+            Event::End(TagEnd::TableCell) => {
+                if let Some(tb) = table.as_mut() {
+                    tb.in_cell = false;
+                    let cell = std::mem::take(&mut tb.cell_spans);
+                    tb.current_row.push(cell);
+                }
+            }
             Event::Start(Tag::Heading { level, .. }) => {
                 flush_spans(
                     &mut current_spans,
                     in_heading,
-                    in_quote,
-                    in_list_item,
+                    quote_depth,
+                    item_depth,
+                    list_stack.len(),
                     &mut pending_marker,
                     &mut blocks,
                 );
@@ -104,8 +214,9 @@ fn parse_blocks(markdown: &str) -> Vec<Block> {
                 flush_spans(
                     &mut current_spans,
                     in_heading,
-                    in_quote,
-                    in_list_item,
+                    quote_depth,
+                    item_depth,
+                    list_stack.len(),
                     &mut pending_marker,
                     &mut blocks,
                 );
@@ -116,8 +227,9 @@ fn parse_blocks(markdown: &str) -> Vec<Block> {
                 flush_spans(
                     &mut current_spans,
                     in_heading,
-                    in_quote,
-                    in_list_item,
+                    quote_depth,
+                    item_depth,
+                    list_stack.len(),
                     &mut pending_marker,
                     &mut blocks,
                 );
@@ -126,48 +238,61 @@ fn parse_blocks(markdown: &str) -> Vec<Block> {
                 flush_spans(
                     &mut current_spans,
                     in_heading,
-                    in_quote,
-                    in_list_item,
+                    quote_depth,
+                    item_depth,
+                    list_stack.len(),
                     &mut pending_marker,
                     &mut blocks,
                 );
-                in_quote = true;
+                quote_depth += 1;
             }
             Event::End(TagEnd::BlockQuote(_)) => {
                 flush_spans(
                     &mut current_spans,
                     in_heading,
-                    in_quote,
-                    in_list_item,
+                    quote_depth,
+                    item_depth,
+                    list_stack.len(),
                     &mut pending_marker,
                     &mut blocks,
                 );
-                in_quote = false;
+                quote_depth = quote_depth.saturating_sub(1);
             }
             Event::Start(Tag::List(start)) => {
                 flush_spans(
                     &mut current_spans,
                     in_heading,
-                    in_quote,
-                    in_list_item,
+                    quote_depth,
+                    item_depth,
+                    list_stack.len(),
                     &mut pending_marker,
                     &mut blocks,
                 );
                 list_stack.push(start);
             }
             Event::End(TagEnd::List(_)) => {
+                flush_spans(
+                    &mut current_spans,
+                    in_heading,
+                    quote_depth,
+                    item_depth,
+                    list_stack.len(),
+                    &mut pending_marker,
+                    &mut blocks,
+                );
                 list_stack.pop();
             }
             Event::Start(Tag::Item) => {
                 flush_spans(
                     &mut current_spans,
                     in_heading,
-                    in_quote,
-                    in_list_item,
+                    quote_depth,
+                    item_depth,
+                    list_stack.len(),
                     &mut pending_marker,
                     &mut blocks,
                 );
-                in_list_item = true;
+                item_depth += 1;
                 pending_marker = match list_stack.last_mut() {
                     Some(Some(num)) => {
                         let m = format!("{num}.");
@@ -181,19 +306,21 @@ fn parse_blocks(markdown: &str) -> Vec<Block> {
                 flush_spans(
                     &mut current_spans,
                     in_heading,
-                    in_quote,
-                    in_list_item,
+                    quote_depth,
+                    item_depth,
+                    list_stack.len(),
                     &mut pending_marker,
                     &mut blocks,
                 );
-                in_list_item = false;
+                item_depth = item_depth.saturating_sub(1);
             }
             Event::Start(Tag::CodeBlock(kind)) => {
                 flush_spans(
                     &mut current_spans,
                     in_heading,
-                    in_quote,
-                    in_list_item,
+                    quote_depth,
+                    item_depth,
+                    list_stack.len(),
                     &mut pending_marker,
                     &mut blocks,
                 );
@@ -213,64 +340,145 @@ fn parse_blocks(markdown: &str) -> Vec<Block> {
                     });
                 }
             }
-            Event::Start(Tag::Strong) => bold = true,
-            Event::End(TagEnd::Strong) => bold = false,
-            Event::Start(Tag::Emphasis) => italic = true,
-            Event::End(TagEnd::Emphasis) => italic = false,
+            Event::Start(Tag::Strong) => bold_depth += 1,
+            Event::End(TagEnd::Strong) => bold_depth = bold_depth.saturating_sub(1),
+            Event::Start(Tag::Emphasis) => italic_depth += 1,
+            Event::End(TagEnd::Emphasis) => italic_depth = italic_depth.saturating_sub(1),
+            Event::Start(Tag::Strikethrough) => strike_depth += 1,
+            Event::End(TagEnd::Strikethrough) => strike_depth = strike_depth.saturating_sub(1),
             Event::Start(Tag::Link { dest_url, .. }) => {
                 link_url = Some(dest_url.to_string());
             }
             Event::End(TagEnd::Link) => {
                 link_url = None;
             }
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                image_url = Some(dest_url.to_string());
+                image_alt.clear();
+            }
+            Event::End(TagEnd::Image) => {
+                if let Some(url) = image_url.take() {
+                    let label = if image_alt.trim().is_empty() {
+                        "[image]".to_owned()
+                    } else {
+                        format!("[{}]", image_alt.trim())
+                    };
+                    image_alt.clear();
+                    let span = InlineSpan {
+                        text: label,
+                        bold: bold_depth > 0,
+                        italic: italic_depth > 0,
+                        strikethrough: strike_depth > 0,
+                        code: false,
+                        link: Some(url),
+                    };
+                    let target = match table.as_mut().filter(|tb| tb.in_cell) {
+                        Some(tb) => &mut tb.cell_spans,
+                        None => &mut current_spans,
+                    };
+                    push_span(target, span);
+                }
+            }
             Event::Code(code) => {
-                current_spans.push(InlineSpan::Code(code.to_string()));
+                if image_url.is_some() {
+                    image_alt.push_str(&code);
+                } else {
+                    let span = InlineSpan {
+                        text: code.to_string(),
+                        bold: bold_depth > 0,
+                        italic: italic_depth > 0,
+                        strikethrough: strike_depth > 0,
+                        code: true,
+                        link: link_url.clone(),
+                    };
+                    let target = match table.as_mut().filter(|tb| tb.in_cell) {
+                        Some(tb) => &mut tb.cell_spans,
+                        None => &mut current_spans,
+                    };
+                    push_span(target, span);
+                }
             }
             Event::Text(text) => {
                 if let Some((_, buf)) = in_code_block.as_mut() {
                     buf.push_str(&text);
-                } else if let Some(url) = &link_url {
-                    current_spans.push(InlineSpan::Link {
-                        text: text.to_string(),
-                        url: url.clone(),
-                    });
-                } else if bold {
-                    current_spans.push(InlineSpan::Bold(text.to_string()));
-                } else if italic {
-                    current_spans.push(InlineSpan::Italic(text.to_string()));
+                } else if image_url.is_some() {
+                    image_alt.push_str(&text);
                 } else {
-                    current_spans.push(InlineSpan::Text(text.to_string()));
+                    let span = InlineSpan {
+                        text: text.to_string(),
+                        bold: bold_depth > 0,
+                        italic: italic_depth > 0,
+                        strikethrough: strike_depth > 0,
+                        code: false,
+                        link: link_url.clone(),
+                    };
+                    let target = match table.as_mut().filter(|tb| tb.in_cell) {
+                        Some(tb) => &mut tb.cell_spans,
+                        None => &mut current_spans,
+                    };
+                    push_span(target, span);
                 }
             }
             Event::SoftBreak => {
                 if let Some((_, buf)) = in_code_block.as_mut() {
                     buf.push('\n');
                 } else {
-                    current_spans.push(InlineSpan::Text(" ".into()));
+                    let span = InlineSpan {
+                        text: " ".into(),
+                        bold: bold_depth > 0,
+                        italic: italic_depth > 0,
+                        strikethrough: strike_depth > 0,
+                        code: false,
+                        link: link_url.clone(),
+                    };
+                    let target = match table.as_mut().filter(|tb| tb.in_cell) {
+                        Some(tb) => &mut tb.cell_spans,
+                        None => &mut current_spans,
+                    };
+                    push_span(target, span);
                 }
             }
             Event::HardBreak => {
                 if let Some((_, buf)) = in_code_block.as_mut() {
                     buf.push('\n');
                 } else {
-                    current_spans.push(InlineSpan::Text("\n".into()));
+                    let span = InlineSpan {
+                        text: "\n".into(),
+                        bold: bold_depth > 0,
+                        italic: italic_depth > 0,
+                        strikethrough: strike_depth > 0,
+                        code: false,
+                        link: link_url.clone(),
+                    };
+                    let target = match table.as_mut().filter(|tb| tb.in_cell) {
+                        Some(tb) => &mut tb.cell_spans,
+                        None => &mut current_spans,
+                    };
+                    push_span(target, span);
                 }
             }
             Event::Rule => {
                 flush_spans(
                     &mut current_spans,
                     in_heading,
-                    in_quote,
-                    in_list_item,
+                    quote_depth,
+                    item_depth,
+                    list_stack.len(),
                     &mut pending_marker,
                     &mut blocks,
                 );
                 blocks.push(Block::Rule);
             }
             Event::TaskListMarker(checked) => {
-                current_spans.push(InlineSpan::Text(
-                    if checked { "[x] " } else { "[ ] " }.into(),
-                ));
+                let span = InlineSpan {
+                    text: if checked { "☑ " } else { "☐ " }.into(),
+                    bold: false,
+                    italic: false,
+                    strikethrough: false,
+                    code: false,
+                    link: None,
+                };
+                push_span(&mut current_spans, span);
             }
             _ => {}
         }
@@ -279,8 +487,9 @@ fn parse_blocks(markdown: &str) -> Vec<Block> {
     flush_spans(
         &mut current_spans,
         in_heading,
-        in_quote,
-        in_list_item,
+        quote_depth,
+        item_depth,
+        list_stack.len(),
         &mut pending_marker,
         &mut blocks,
     );
@@ -290,30 +499,120 @@ fn parse_blocks(markdown: &str) -> Vec<Block> {
             code: code.trim_end_matches('\n').to_owned(),
         });
     }
+    if let Some(tb) = table.take() {
+        if !tb.headers.is_empty() || !tb.rows.is_empty() {
+            blocks.push(Block::Table {
+                headers: tb.headers,
+                rows: tb.rows,
+            });
+        }
+    }
     blocks
 }
 
-fn render_spans(ui: &mut Ui<'_>, spans: &[InlineSpan], size: Option<f32>) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EffectiveFontKey {
+    weight: u16,
+    italic: bool,
+    mono: bool,
+    tabular_nums: bool,
+}
+
+fn render_spans(
+    ui: &mut Ui<'_>,
+    spans: &[InlineSpan],
+    size: Option<f32>,
+    inherited_semibold: bool,
+) {
     let mut clicked_url: Option<String> = None;
+    let base_weight = if inherited_semibold {
+        FontWeight::SEMIBOLD
+    } else {
+        FontWeight::NORMAL
+    };
+
     let rich = ui.rich_text::<String>(|r| {
+        // Track previous non-padded run's effective font and trailing char so two adjacent runs
+        // NEVER trigger CPUI 0.4.0's CJK `grouped = true` multi-run shaping overlap bug.
+        let mut prev_run: Option<(EffectiveFontKey, bool)> = None;
+
         for span in spans {
-            match span {
-                InlineSpan::Text(t) => {
-                    r.text(t);
+            if span.text.is_empty() {
+                continue;
+            }
+            let starts_non_ascii = span.text.chars().next().is_some_and(|c| !c.is_ascii());
+            let ends_non_ascii = span.text.chars().next_back().is_some_and(|c| !c.is_ascii());
+
+            if span.code {
+                // Code runs have horizontal padding (`pad > 0`), so CPUI never groups them.
+                let mut run = if let Some(url) = &span.link {
+                    r.link(&span.text, url.clone()).mono()
+                } else {
+                    r.code(&span.text)
+                };
+                if span.strikethrough {
+                    run = run.line_through();
                 }
-                InlineSpan::Bold(t) => {
-                    r.bold(t);
+                let _ = run;
+                prev_run = None;
+                continue;
+            }
+
+            let weight = if span.link.is_some() {
+                if span.bold {
+                    if inherited_semibold {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::SEMIBOLD
+                    }
+                } else if inherited_semibold {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::MEDIUM
                 }
-                InlineSpan::Italic(t) => {
-                    r.italic(t);
-                }
-                InlineSpan::Code(t) => {
-                    r.code(t);
-                }
-                InlineSpan::Link { text, url } => {
-                    r.link(text, url.clone());
+            } else if span.bold {
+                FontWeight::BOLD
+            } else {
+                base_weight
+            };
+
+            let mut tabular = span.strikethrough;
+            let mut key = EffectiveFontKey {
+                weight: weight.0,
+                italic: span.italic,
+                mono: false,
+                tabular_nums: tabular,
+            };
+
+            // If an adjacent non-padded run has the exact same Font AND meets at non-ASCII|non-ASCII,
+            // flip `tabular_nums` to keep CPUI from merging them into one fallback-font group.
+            if let Some((prev_key, prev_non_ascii)) = prev_run {
+                if prev_key == key && prev_non_ascii && starts_non_ascii {
+                    tabular = !tabular;
+                    key.tabular_nums = tabular;
                 }
             }
+
+            let mut run = if let Some(url) = &span.link {
+                r.link(&span.text, url.clone())
+            } else {
+                r.text(&span.text)
+            };
+            if weight != base_weight {
+                run = run.font_weight(weight);
+            }
+            if span.italic {
+                run = run.italic();
+            }
+            if span.strikethrough {
+                run = run.line_through().muted();
+            }
+            if tabular {
+                run = run.tabular_nums(true);
+            }
+            let _ = run;
+
+            prev_run = Some((key, ends_non_ascii));
         }
     });
     let rich = rich.w_fill().selectable();
@@ -331,7 +630,7 @@ fn render_spans(ui: &mut Ui<'_>, spans: &[InlineSpan], size: Option<f32>) {
     }
 }
 
-/// Renders Markdown prose, inline code, links, headings, blockquotes, lists, and fenced code blocks.
+/// Renders Markdown prose, inline code, links, headings, blockquotes, lists, tables, and fenced code blocks.
 pub fn render_markdown(ui: &mut Ui<'_>, text: &str) {
     let theme = ui.theme();
     let sem = semantics(&theme);
@@ -352,11 +651,11 @@ pub fn render_markdown(ui: &mut Ui<'_>, text: &str) {
                         _ => theme.font_size,
                     };
                     ui.column().w_fill().pt(4).font_semibold().children(|ui| {
-                        render_spans(ui, spans, Some(size));
+                        render_spans(ui, spans, Some(size), true);
                     });
                 }
                 Block::Paragraph(spans) => {
-                    render_spans(ui, spans, None);
+                    render_spans(ui, spans, None, false);
                 }
                 Block::Quote(spans) => {
                     ui.row()
@@ -373,17 +672,86 @@ pub fn render_markdown(ui: &mut Ui<'_>, text: &str) {
                                 .rounded_full()
                                 .children(|_| {});
                             ui.column().w_fill().pl(8).muted().children(|ui| {
-                                render_spans(ui, spans, None);
+                                render_spans(ui, spans, None, false);
                             });
                         });
                 }
-                Block::ListItem { marker, spans } => {
-                    ui.row().w_fill().gap(8).children(|ui| {
+                Block::ListItem {
+                    depth,
+                    marker,
+                    spans,
+                } => {
+                    let indent = (*depth).min(4) as f32 * 18.0;
+                    ui.row().w_fill().pl(indent).gap(8).children(|ui| {
                         ui.text(marker).muted().w(20);
                         ui.column().w_fill().children(|ui| {
-                            render_spans(ui, spans, None);
+                            render_spans(ui, spans, None, false);
                         });
                     });
+                }
+                Block::Table { headers, rows } => {
+                    let col_count = headers
+                        .len()
+                        .max(rows.iter().map(Vec::len).max().unwrap_or(0))
+                        .max(1);
+                    ui.column()
+                        .w_fill()
+                        .bg(theme.surface)
+                        .bordered()
+                        .rounded(10)
+                        .children(|ui| {
+                            if !headers.is_empty() {
+                                ui.row()
+                                    .w_fill()
+                                    .bg(sem.code_header_bg)
+                                    .px(10)
+                                    .py(7)
+                                    .gap(12)
+                                    .font_semibold()
+                                    .children(|ui| {
+                                        for c in 0..col_count {
+                                            ui.key(("th", c), |ui| {
+                                                ui.column().w_fill().children(|ui| {
+                                                    if let Some(cell) = headers.get(c) {
+                                                        render_spans(
+                                                            ui,
+                                                            cell,
+                                                            Some(theme.font_size_sm),
+                                                            true,
+                                                        );
+                                                    }
+                                                });
+                                            });
+                                        }
+                                    });
+                                if !rows.is_empty() {
+                                    ui.separator();
+                                }
+                            }
+                            for (r_idx, row) in rows.iter().enumerate() {
+                                ui.key(("tr", r_idx), |ui| {
+                                    if r_idx > 0 {
+                                        ui.separator();
+                                    }
+                                    ui.row().w_fill().px(10).py(6).gap(12).children(|ui| {
+                                        for c in 0..col_count {
+                                            ui.key(("td", c), |ui| {
+                                                ui.column().w_fill().children(|ui| {
+                                                    if let Some(cell) = row.get(c) {
+                                                        render_spans(
+                                                            ui,
+                                                            cell,
+                                                            Some(theme.font_size_sm),
+                                                            false,
+                                                        );
+                                                    }
+                                                });
+                                            });
+                                        }
+                                    });
+                                });
+                            }
+                        });
                 }
                 Block::Code { lang, code } => {
                     ui.column()

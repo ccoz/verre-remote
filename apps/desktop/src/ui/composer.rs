@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
 
 use base64::Engine;
 use cpui::{
-    t, Color, IconName, Key, LineCap, LineJoin, Path, Rect, Shortcut, Side, StrokeStyle, Ui,
+    t, Bitmap, Color, FileDialog, FileDialogOutcome, IconName, Key, LineCap, LineJoin, Path, Rect,
+    Shortcut, Side, Sizing, StrokeStyle, Ui,
 };
 use verre_proto::{
     AgentInfo, ConfigCategory, ConfigChoice, ConfigOption, ContentBlock, MentionTarget,
@@ -11,11 +13,15 @@ use verre_proto::{
 
 use crate::theme::{semantics, SemanticColors};
 
+const COMPOSER_FILE_DIALOG_KEY: &str = "composer-attach-files";
+const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct ImageAttachment {
     pub label: String,
     pub mime_type: String,
     pub base64: String,
+    pub preview: Option<Bitmap>,
 }
 
 #[derive(Debug, Clone)]
@@ -35,6 +41,7 @@ pub struct ComposerState {
     pub agent_mentions: Vec<MentionTarget>,
     pub recovery: Option<PendingRecovery>,
     pub sending: bool,
+    pub composer_focused: bool,
 }
 
 impl ComposerState {
@@ -473,6 +480,24 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
     let can_attach_image = view.agent.is_some_and(|a| a.capabilities.image_input);
     let agent_name = view.agent.map(|a| a.name.as_str()).unwrap_or("Agent");
 
+    // Process results from the native OS file picker opened by '+'
+    match ui.file_dialog_outcome(COMPOSER_FILE_DIALOG_KEY) {
+        Some(FileDialogOutcome::Chosen(paths)) => {
+            let owned = paths.to_vec();
+            attach_local_files(&owned, view.state, can_attach_image, agent_name, ui);
+        }
+        Some(FileDialogOutcome::Unavailable) => {
+            ui.toast(t!("composer-file-dialog-unavailable")).warning();
+        }
+        _ => {}
+    }
+
+    // Accept image files dropped onto the window while a resumable composer is active
+    if view.resumable && !ui.input().dropped.is_empty() {
+        let dropped = ui.input().dropped.clone();
+        attach_local_files(&dropped, view.state, can_attach_image, agent_name, ui);
+    }
+
     ui.column()
         .w_fill()
         .items_center()
@@ -690,14 +715,36 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
                                 let mut remove_img = None;
                                 for (idx, img) in view.state.images.iter().enumerate() {
                                     ui.key(("img", idx), |ui| {
-                                        if ui
-                                            .badge(&img.label)
-                                            .icon(IconName::Image)
-                                            .closable()
-                                            .closed()
-                                        {
-                                            remove_img = Some(idx);
-                                        }
+                                        ui.row()
+                                            .gap(6)
+                                            .px(6)
+                                            .py(4)
+                                            .bg(theme.muted)
+                                            .rounded(8)
+                                            .items_center()
+                                            .children(|ui| {
+                                                if let Some(bmp) = &img.preview {
+                                                    ui.image(bmp)
+                                                        .w(Sizing::Fixed(28.0))
+                                                        .h(Sizing::Fixed(28.0));
+                                                } else {
+                                                    ui.icon(IconName::Image)
+                                                        .size(14)
+                                                        .text_color(theme.muted_foreground);
+                                                }
+                                                ui.text(&img.label).text_sm().truncate();
+                                                if ui
+                                                    .button(t!("action-close"))
+                                                    .icon(IconName::Close)
+                                                    .icon_only()
+                                                    .tooltip(t!("action-close"))
+                                                    .small()
+                                                    .ghost()
+                                                    .clicked()
+                                                {
+                                                    remove_img = Some(idx);
+                                                }
+                                            });
                                     });
                                 }
                                 if let Some(idx) = remove_img {
@@ -721,13 +768,67 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
                                 t!("composer-placeholder-generic").to_string()
                             };
 
+                            // Enter sends the message; Ctrl+Enter / Cmd+Enter / Shift+Enter
+                            // passes through to the multiline textarea to insert a newline.
+                            let plain_enter =
+                                ui.input().shortcuts.contains(&Shortcut::new(Key::Enter));
+                            let newline_enter = ui
+                                .input()
+                                .shortcuts
+                                .contains(&Shortcut::new(Key::Enter).ctrl())
+                                || ui
+                                    .input()
+                                    .shortcuts
+                                    .contains(&Shortcut::command(Key::Enter))
+                                || ui
+                                    .input()
+                                    .shortcuts
+                                    .contains(&Shortcut::new(Key::Enter).shift());
+                            if view.state.composer_focused
+                                && ui.input().preedit.is_empty()
+                                && plain_enter
+                                && !newline_enter
+                            {
+                                ui.take_key(Key::Enter);
+                                if view.connected && view.state.can_send() && !view.state.sending {
+                                    action = Some(ComposerAction::Send);
+                                }
+                            }
+
                             let input_res = ui
                                 .textarea(&mut view.state.draft)
-                                .placeholder(placeholder)
+                                .placeholder(&placeholder)
+                                .aria_label(&placeholder)
                                 .multiline(2)
                                 .max_rows(8)
                                 .unframed()
-                                .w_fill();
+                                .w_fill()
+                                .response();
+
+                            view.state.composer_focused = input_res.focused();
+
+                            // Direct Ctrl+V / Cmd+V clipboard image paste inside the input box
+                            if input_res.pasted() {
+                                if let Some(clip) = ui.clipboard_image() {
+                                    if !can_attach_image {
+                                        ui.toast(t!("composer-no-images", agent = agent_name));
+                                    } else if clip.png().len() <= MAX_IMAGE_BYTES {
+                                        let b64 = base64::engine::general_purpose::STANDARD
+                                            .encode(clip.png());
+                                        let preview = Bitmap::from_png(clip.png()).ok();
+                                        let n = view.state.images.len() + 1;
+                                        view.state.images.push(ImageAttachment {
+                                            label: format!("clipboard-{n}.png"),
+                                            mime_type: "image/png".into(),
+                                            base64: b64,
+                                            preview,
+                                        });
+                                        ui.toast(t!("composer-attached-image"));
+                                    } else {
+                                        ui.toast(t!("composer-image-too-large")).warning();
+                                    }
+                                }
+                            }
 
                             if input_res.changed() && view.has_cwd {
                                 let new_query = extract_trailing_at(&view.state.draft);
@@ -742,16 +843,6 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
                             }
                         });
 
-                        let send_shortcut = ui.shortcut_pressed(Shortcut::command(Key::Enter))
-                            || ui.shortcut_pressed(Shortcut::new(Key::Enter).ctrl());
-                        if send_shortcut
-                            && view.connected
-                            && view.state.can_send()
-                            && !view.state.sending
-                        {
-                            action = Some(ComposerAction::Send);
-                        }
-
                         // Bottom controls row: [+] [Model v] [Brain High v] [ShieldOff Turbo v] ... [(↑)]
                         ui.row()
                             .w_fill()
@@ -761,7 +852,7 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
                             .gap(4)
                             .items_center()
                             .children(|ui| {
-                                // '+' borderless trigger opening native Verre's add menu above
+                                // '+' directly opens the native OS file picker dialog
                                 let (_, plus_resp) = ui
                                     .row()
                                     .w(28)
@@ -777,65 +868,19 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
                                     });
                                 ui.tooltip_with(&plus_resp, t!("composer-add-tooltip"))
                                     .side(Side::Top);
-                                ui.dropdown_menu(&plus_resp).side(Side::Top).children(|ui| {
-                                    let mut img_item = ui
-                                        .menu_item(t!("composer-paste-image"))
-                                        .icon(IconName::Image);
+                                if plus_resp.clicked() {
                                     if !can_attach_image {
-                                        img_item = img_item.description(t!(
-                                            "composer-no-images",
-                                            agent = agent_name
-                                        ));
+                                        ui.toast(t!("composer-no-images", agent = agent_name));
+                                    } else {
+                                        let dialog = FileDialog::open_files()
+                                            .title(t!("composer-pick-files-title").to_string())
+                                            .filter(
+                                                t!("composer-filter-images").to_string(),
+                                                &["png", "jpg", "jpeg", "gif", "webp"],
+                                            );
+                                        ui.show_file_dialog(COMPOSER_FILE_DIALOG_KEY, dialog);
                                     }
-                                    if img_item.clicked() {
-                                        if !can_attach_image {
-                                            ui.toast(t!("composer-no-images", agent = agent_name));
-                                        } else if let Some(clip) = ui.clipboard_image() {
-                                            if clip.png().len() <= 8 * 1024 * 1024 {
-                                                let b64 = base64::engine::general_purpose::STANDARD
-                                                    .encode(clip.png());
-                                                let n = view.state.images.len() + 1;
-                                                view.state.images.push(ImageAttachment {
-                                                    label: format!("clipboard-{n}.png"),
-                                                    mime_type: "image/png".into(),
-                                                    base64: b64,
-                                                });
-                                                ui.toast(t!("composer-attached-image"));
-                                            } else {
-                                                ui.toast(t!("composer-image-too-large")).warning();
-                                            }
-                                        } else {
-                                            ui.toast(t!("composer-no-clipboard-image"));
-                                        }
-                                    }
-                                    if view.has_cwd
-                                        && ui
-                                            .menu_item(t!("composer-mention-file"))
-                                            .icon(IconName::FileText)
-                                            .clicked()
-                                    {
-                                        if !view.state.draft.is_empty()
-                                            && !view.state.draft.ends_with(char::is_whitespace)
-                                        {
-                                            view.state.draft.push(' ');
-                                        }
-                                        view.state.draft.push('@');
-                                        view.state.active_at_query = Some(String::new());
-                                        action = Some(ComposerAction::QueryFiles(String::new()));
-                                    }
-                                    if !view.commands.is_empty()
-                                        && ui
-                                            .menu_item(t!("composer-slash-command"))
-                                            .icon(IconName::Code)
-                                            .clicked()
-                                    {
-                                        if view.state.draft.trim().is_empty() {
-                                            view.state.draft = "/".into();
-                                        } else if !view.state.draft.starts_with('/') {
-                                            view.state.draft.insert(0, '/');
-                                        }
-                                    }
-                                });
+                                }
 
                                 // Borderless inline option pickers matching native Verre OptionPicker
                                 let (primary_opts, extra_opts) =
@@ -1395,6 +1440,82 @@ fn extract_trailing_at(draft: &str) -> Option<String> {
         return None;
     }
     Some(query.to_owned())
+}
+
+fn attach_local_files(
+    paths: &[PathBuf],
+    state: &mut ComposerState,
+    can_attach_image: bool,
+    agent_name: &str,
+    ui: &mut Ui<'_>,
+) {
+    if paths.is_empty() {
+        return;
+    }
+    if !can_attach_image {
+        ui.toast(t!("composer-no-images", agent = agent_name));
+        return;
+    }
+
+    let mut attached = 0usize;
+    let mut skipped_non_image = 0usize;
+
+    for path in paths {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let mime_type = match ext.as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            _ => {
+                skipped_non_image += 1;
+                continue;
+            }
+        };
+
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(err) => {
+                ui.toast(t!("composer-attach-failed", error = err.to_string()))
+                    .danger();
+                continue;
+            }
+        };
+        if bytes.len() > MAX_IMAGE_BYTES {
+            ui.toast(t!("composer-image-too-large")).warning();
+            continue;
+        }
+        let preview = match mime_type {
+            "image/png" => Bitmap::from_png(&bytes).ok(),
+            "image/jpeg" => Bitmap::from_jpeg(&bytes).ok(),
+            "image/webp" => Bitmap::from_webp(&bytes).ok(),
+            _ => None,
+        };
+        let label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("image")
+            .to_owned();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        state.images.push(ImageAttachment {
+            label,
+            mime_type: mime_type.into(),
+            base64: b64,
+            preview,
+        });
+        attached += 1;
+    }
+
+    if attached > 0 {
+        ui.toast(t!("composer-attached-files", count = attached));
+    }
+    if skipped_non_image > 0 {
+        ui.toast(t!("composer-images-only")).warning();
+    }
 }
 
 fn replace_trailing_at(draft: &mut String, replacement: &str) {

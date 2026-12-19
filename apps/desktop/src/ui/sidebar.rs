@@ -531,7 +531,10 @@ pub fn show_sidebar(ui: &mut Ui<'_>, view: SidebarView<'_>) -> Option<SidebarAct
                                 for agent in with_limits {
                                     ui.key(&agent.id, |ui| {
                                         ui.column().w_fill().gap(4).children(|ui| {
-                                            ui.text(&agent.name).text_sm().font_medium();
+                                            ui.row().gap(6).items_center().children(|ui| {
+                                                draw_agent_badge(ui, &agent.id, 14.0);
+                                                ui.text(&agent.name).text_sm().font_medium();
+                                            });
                                             for rl in &agent.rate_limits {
                                                 let pct = rl.used_percent.clamp(0.0, 100.0);
                                                 ui.row().w_fill().gap(8).items_center().children(

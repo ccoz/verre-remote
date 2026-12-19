@@ -82,6 +82,54 @@ impl ComposerState {
     pub fn can_send(&self) -> bool {
         !self.draft.trim().is_empty() || !self.images.is_empty()
     }
+
+    /// Restores a previous message's content blocks back into the composer for editing.
+    /// Returns `false` if any image block lacked inline data and could not be restored.
+    pub fn restore_from_blocks(&mut self, content: &[ContentBlock]) -> bool {
+        self.clear_after_send();
+        let mut text_parts = Vec::new();
+        let mut all_images_restored = true;
+        for block in content {
+            match block {
+                ContentBlock::Text { text } => {
+                    if !text.is_empty() {
+                        text_parts.push(text.as_str());
+                    }
+                }
+                ContentBlock::File { path, .. } => {
+                    if !self.file_mentions.iter().any(|p| p == path) {
+                        self.file_mentions.push(path.clone());
+                    }
+                }
+                ContentBlock::Image {
+                    mime_type, data, ..
+                } => {
+                    if let Some(b64) = data {
+                        let preview = base64::engine::general_purpose::STANDARD
+                            .decode(b64)
+                            .ok()
+                            .and_then(|bytes| match mime_type.as_str() {
+                                "image/png" => Bitmap::from_png(&bytes).ok(),
+                                "image/jpeg" | "image/jpg" => Bitmap::from_jpeg(&bytes).ok(),
+                                "image/webp" => Bitmap::from_webp(&bytes).ok(),
+                                _ => None,
+                            });
+                        let idx = self.images.len() + 1;
+                        self.images.push(ImageAttachment {
+                            label: format!("Image {idx}"),
+                            mime_type: mime_type.clone(),
+                            base64: b64.clone(),
+                            preview,
+                        });
+                    } else {
+                        all_images_restored = false;
+                    }
+                }
+            }
+        }
+        self.draft = text_parts.join("\n");
+        all_images_restored
+    }
 }
 
 pub enum ComposerAction {

@@ -20,13 +20,13 @@ use verre_proto::{
     rpc::{
         AgentsResult, AppInfo, AuthSession, FilePreviewContent, GitDiffResult, GitFileChange,
         GitStatusResult, ProjectsResult, RpcRequest, RpcResponse, ThreadOpenResult,
-        ThreadRawResult, ThreadsListResult, WorkspaceFileResult,
+        ThreadRawResult, ThreadSideQuestionResult, ThreadsListResult, WorkspaceFileResult,
     },
     AgentAuth, AgentCapabilities, AgentInfo, AgentKind, AuthState, ConfigCategory, ConfigChoice,
-    ConfigOption, ContentBlock, InteractionRequest, Item, ItemKind, NoticeLevel, PermissionOption,
-    PermissionOptionKind, Project, RawDirection, RawEntry, RequestBody, SlashCommand, ThreadSource,
-    ThreadStatus, ThreadSummary, ThreadUsage, ToolCall, ToolContent, ToolKind, ToolStatus,
-    PROTOCOL_VERSION,
+    ConfigOption, ContentBlock, ForkCapabilities, InteractionRequest, Item, ItemKind, NoticeLevel,
+    PermissionOption, PermissionOptionKind, Project, RawDirection, RawEntry, RequestBody,
+    SlashCommand, StopReason, ThreadSource, ThreadStatus, ThreadSummary, ThreadUsage, ToolCall,
+    ToolContent, ToolKind, ToolStatus, PROTOCOL_VERSION,
 };
 
 use crate::{
@@ -41,6 +41,10 @@ use crate::{
             unrecognized_slash_command, ComposerAction, ComposerState, ComposerView,
         },
         drawer::{wrap_wire_payload, DrawerTab},
+        history_edit::{
+            is_native_fork_turn_id, resolve_message_edit_actions, side_question_of, turn_openers,
+            MessageEditAction,
+        },
         hosts_dialog::PairFormState,
         timeline::{
             anchored_offset_after_prepend, show_timeline, QuestionDrafts, TimelineAction,
@@ -522,6 +526,7 @@ async fn handle_mock_ws(mut socket: WebSocket, state: Arc<MockServerState>) {
                         mid_turn_input: false,
                         resume: true,
                         list_sessions: true,
+                        side_question: true,
                         ..Default::default()
                     },
                     error: None,
@@ -687,6 +692,17 @@ async fn handle_mock_ws(mut socket: WebSocket, state: Arc<MockServerState>) {
                 ],
             })
             .unwrap(),
+            "threads.sideQuestion" => {
+                let q = req
+                    .params
+                    .get("question")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                serde_json::to_value(ThreadSideQuestionResult {
+                    answer: format!("Side answer for **{q}**"),
+                })
+                .unwrap()
+            }
             _ => json!({}),
         };
 
@@ -846,6 +862,21 @@ fn end_to_end_connect_open_thread_approve_and_view_git_diff() {
         raw_copy_all.x + raw_copy_all.w <= 1280.0,
         "raw drawer Copy all button clipped past right edge: {raw_copy_all:?}"
     );
+
+    // Side question header toggle opens Side tab (enabled via agent.capabilities.side_question),
+    // renders within viewport bounds, and clicking again collapses it.
+    harness.click(Role::Button, "Side question");
+    harness.frame();
+    assert!(harness.app.drawer.open);
+    assert_eq!(harness.app.drawer.active_tab(), DrawerTab::Side);
+    let side_close = harness.get(Role::Button, "Close").rect();
+    assert!(
+        side_close.x + side_close.w <= 1280.0,
+        "side drawer Close button clipped past right edge: {side_close:?}"
+    );
+    harness.click(Role::Button, "Side question");
+    harness.frame();
+    assert!(!harness.app.drawer.open);
 }
 
 #[test]
@@ -1103,4 +1134,350 @@ fn timeline_worklog_expands_steps_and_surfaces_delegated_child_card() {
         all_labels.iter().any(|l| l.contains("1 failed")),
         "expected failure count in rich WorkLog summary, got: {all_labels:?}"
     );
+}
+
+#[test]
+fn history_edit_resolution_matches_verre_v0_7_6_rules() {
+    assert!(is_native_fork_turn_id(Some("step-4")));
+    assert!(is_native_fork_turn_id(Some("msg-uuid-1")));
+    assert!(!is_native_fork_turn_id(None));
+    assert!(!is_native_fork_turn_id(Some("")));
+    assert!(!is_native_fork_turn_id(Some("   ")));
+    assert!(!is_native_fork_turn_id(Some("acp:turn-1")));
+    assert!(!is_native_fork_turn_id(Some("replay:u1")));
+
+    let mk_user = |id: &str, ord: u64, turn_id: Option<&str>| Item {
+        id: id.into(),
+        ordinal: ord,
+        ts: Some(1),
+        turn_id: turn_id.map(ToOwned::to_owned),
+        kind: ItemKind::UserMessage {
+            content: vec![ContentBlock::Text { text: "hi".into() }],
+        },
+    };
+    let mk_agent = |id: &str, ord: u64, turn_id: Option<&str>| Item {
+        id: id.into(),
+        ordinal: ord,
+        ts: Some(2),
+        turn_id: turn_id.map(ToOwned::to_owned),
+        kind: ItemKind::AgentMessage {
+            text: "ok".into(),
+            streaming: false,
+        },
+    };
+    let mk_end = |id: &str, ord: u64, turn_id: Option<&str>, stop_reason: StopReason| Item {
+        id: id.into(),
+        ordinal: ord,
+        ts: Some(3),
+        turn_id: turn_id.map(ToOwned::to_owned),
+        kind: ItemKind::TurnEnd {
+            stop_reason,
+            duration_ms: Some(100),
+            usage: None,
+        },
+    };
+    let mk_notice = |id: &str, ord: u64| Item {
+        id: id.into(),
+        ordinal: ord,
+        ts: Some(1),
+        turn_id: None,
+        kind: ItemKind::Notice {
+            level: NoticeLevel::Info,
+            text: "note".into(),
+            detail: None,
+        },
+    };
+
+    // turn_openers keeps only the first user message per turn and guards has_more
+    let opener_items = vec![
+        mk_user("u1", 1, Some("t1")),
+        mk_user("u1b", 2, Some("t1")),
+        mk_agent("a1", 3, Some("t1")),
+        mk_user("u2", 4, Some("t2")),
+    ];
+    let openers_all = turn_openers(&opener_items, false);
+    assert!(
+        openers_all.contains("u1") && openers_all.contains("u2") && !openers_all.contains("u1b")
+    );
+    let openers_more = turn_openers(&opener_items, true);
+    assert!(!openers_more.contains("u1") && openers_more.contains("u2"));
+
+    // Per-turn fork (Antigravity 1.5.28+ / Kiro 3.11+): turn 1 -> NewThread, later turns -> Fork,
+    // skipping steer messages, cancelled/error/synthetic turn ends, and missing turn_end.
+    let branch_items = vec![
+        mk_notice("n0", 1),
+        mk_user("u1", 2, Some("turn-0")),
+        mk_agent("a1", 3, Some("turn-0")),
+        mk_end("e1", 4, Some("step-2"), StopReason::EndTurn),
+        mk_user("u2", 5, Some("turn-3")),
+        mk_user("u2-steer", 6, Some("turn-3")),
+        mk_agent("a2", 7, Some("turn-3")),
+        mk_end("e2", 8, Some("step-5"), StopReason::Cancelled),
+        mk_user("u3", 9, Some("turn-6")),
+        mk_agent("a3", 10, Some("turn-6")),
+        mk_end("e3", 11, Some("replay:u3"), StopReason::EndTurn),
+        mk_user("u4", 12, Some("turn-7")),
+        mk_agent("a4", 13, Some("turn-7")),
+        mk_end("e4", 14, Some("step-9"), StopReason::EndTurn),
+        mk_user("u5", 15, Some("turn-10")),
+    ];
+    let actions = resolve_message_edit_actions(&branch_items, false, false, true, None);
+    assert_eq!(actions.get("u1"), Some(&MessageEditAction::NewThread));
+    assert_eq!(
+        actions.get("u2"),
+        Some(&MessageEditAction::Fork {
+            turn_id: "step-2".into()
+        })
+    );
+    assert!(!actions.contains_key("u2-steer"));
+    assert!(!actions.contains_key("u3"));
+    assert!(!actions.contains_key("u4"));
+    assert_eq!(
+        actions.get("u5"),
+        Some(&MessageEditAction::Fork {
+            turn_id: "step-9".into()
+        })
+    );
+
+    // When has_more is true, first visible user message is never treated as turn 1
+    let paged = vec![
+        mk_user("u5", 50, Some("t5")),
+        mk_agent("a5", 51, Some("t5")),
+        mk_end("e5", 52, Some("step-10"), StopReason::EndTurn),
+        mk_user("u6", 53, Some("t6")),
+    ];
+    let paged_actions = resolve_message_edit_actions(&paged, true, false, true, None);
+    assert!(!paged_actions.contains_key("u5"));
+    assert_eq!(
+        paged_actions.get("u6"),
+        Some(&MessageEditAction::Fork {
+            turn_id: "step-10".into()
+        })
+    );
+
+    // Rollback takes precedence when supported
+    let rb = resolve_message_edit_actions(&paged, false, true, true, Some("u6"));
+    assert_eq!(
+        rb.get("u5"),
+        Some(&MessageEditAction::Rollback {
+            turn_id: "t5".into()
+        })
+    );
+    assert_eq!(
+        rb.get("u6"),
+        Some(&MessageEditAction::Rollback {
+            turn_id: "t6".into()
+        })
+    );
+
+    // /btw side question parsing
+    assert_eq!(
+        side_question_of(&[ContentBlock::Text {
+            text: "/btw why did this fail?".into()
+        }]),
+        Some("why did this fail?".into())
+    );
+    assert_eq!(
+        side_question_of(&[ContentBlock::Text {
+            text: "  /btw  ".into()
+        }]),
+        Some(String::new())
+    );
+    assert_eq!(
+        side_question_of(&[ContentBlock::Text {
+            text: "/btwnope".into()
+        }]),
+        None
+    );
+
+    // Composer draft restoration reports missing inline image data
+    let mut composer = ComposerState::default();
+    let all_restored = composer.restore_from_blocks(&[
+        ContentBlock::Text {
+            text: "Fix build".into(),
+        },
+        ContentBlock::File {
+            path: "src/main.rs".into(),
+            name: None,
+        },
+        ContentBlock::Image {
+            mime_type: "image/png".into(),
+            data: None,
+            uri: Some("file:///tmp/x.png".into()),
+        },
+    ]);
+    assert!(!all_restored);
+    assert_eq!(composer.draft, "Fix build");
+    assert_eq!(composer.file_mentions, vec!["src/main.rs".to_string()]);
+}
+
+#[test]
+fn timeline_surfaces_per_turn_fork_and_branch_edit_for_antigravity_v0_7_6() {
+    let _guard = LANG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    install_translations();
+    cpui::i18n::set_language("en-US");
+
+    let thread = ThreadSummary {
+        id: "antigravity:s1".into(),
+        agent_id: "antigravity".into(),
+        native_id: "s1".into(),
+        title: "Per-turn fork demo".into(),
+        preview: None,
+        cwd: Some("/workspace/app".into()),
+        created_at: Some(1_700_000_000_000),
+        updated_at: 1_700_000_060_000,
+        source: ThreadSource::Verre,
+        origin: None,
+        status: ThreadStatus::Idle,
+        live: false,
+        resumable: true,
+        parent: None,
+        child_count: 0,
+        model: None,
+        archived: false,
+        pinned: false,
+        internal: false,
+        unseen_failure_id: None,
+    };
+    let agents = vec![AgentInfo {
+        id: "antigravity".into(),
+        name: "Antigravity".into(),
+        kind: AgentKind::Acp,
+        installed: true,
+        version: Some("1.5.32".into()),
+        path: Some("/usr/local/bin/agy".into()),
+        auth: AgentAuth {
+            state: AuthState::Ok,
+            methods: vec![],
+            account: None,
+            provider: None,
+            endpoint: None,
+        },
+        capabilities: AgentCapabilities {
+            resume: true,
+            fork: ForkCapabilities {
+                whole: true,
+                at_turn: true,
+            },
+            ..Default::default()
+        },
+        error: None,
+        rate_limits: vec![],
+        rate_limits_updated_at: None,
+        rate_limits_source: None,
+        rate_limits_external: false,
+    }];
+
+    let timeline = verre_client::ThreadTimeline::from_open(ThreadOpenResult {
+        thread,
+        items: vec![
+            Item {
+                id: "u1".into(),
+                ordinal: 1,
+                ts: Some(1_700_000_001_000),
+                turn_id: Some("t1".into()),
+                kind: ItemKind::UserMessage {
+                    content: vec![ContentBlock::Text {
+                        text: "First prompt".into(),
+                    }],
+                },
+            },
+            Item {
+                id: "a1".into(),
+                ordinal: 2,
+                ts: Some(1_700_000_002_000),
+                turn_id: Some("t1".into()),
+                kind: ItemKind::AgentMessage {
+                    text: "First answer".into(),
+                    streaming: false,
+                },
+            },
+            Item {
+                id: "e1".into(),
+                ordinal: 3,
+                ts: Some(1_700_000_003_000),
+                turn_id: Some("step-4".into()),
+                kind: ItemKind::TurnEnd {
+                    stop_reason: StopReason::EndTurn,
+                    duration_ms: Some(2000),
+                    usage: None,
+                },
+            },
+            Item {
+                id: "u2".into(),
+                ordinal: 4,
+                ts: Some(1_700_000_004_000),
+                turn_id: Some("t2".into()),
+                kind: ItemKind::UserMessage {
+                    content: vec![ContentBlock::Text {
+                        text: "Second prompt".into(),
+                    }],
+                },
+            },
+        ],
+        has_more: false,
+        seq: 4,
+        options: vec![],
+        commands: vec![],
+        usage: ThreadUsage::default(),
+        queue: vec![],
+    });
+
+    struct HarnessApp {
+        timeline: verre_client::ThreadTimeline,
+        agents: Vec<AgentInfo>,
+        drafts: QuestionDrafts,
+        scroll: TimelineScrollState,
+        last_action: Option<TimelineAction>,
+    }
+
+    impl cpui::App for HarnessApp {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            if let Some(a) = show_timeline(
+                ui,
+                &self.timeline,
+                &[],
+                &self.agents,
+                &mut self.drafts,
+                &mut self.scroll,
+            ) {
+                self.last_action = Some(a);
+            }
+        }
+    }
+
+    let mut harness = Harness::with(
+        Setup::new().size(900, 720),
+        HarnessApp {
+            timeline,
+            agents,
+            drafts: QuestionDrafts::default(),
+            scroll: TimelineScrollState::default(),
+            last_action: None,
+        },
+    );
+    harness.frame();
+
+    // Turn 1 -> "Edit in new chat", Turn 1 TurnEnd -> "Fork from here", Turn 2 -> "Edit in new branch"
+    assert!(harness.find(Role::Button, "Edit in new chat").is_some());
+    assert!(harness.find(Role::Button, "Fork from here").is_some());
+    assert!(harness.find(Role::Button, "Edit in new branch").is_some());
+
+    harness.click(Role::Button, "Edit in new branch");
+    assert!(matches!(
+        harness.app.last_action,
+        Some(TimelineAction::RequestEditMessage {
+            action: MessageEditAction::Fork { ref turn_id },
+            ..
+        }) if turn_id == "step-4"
+    ));
+
+    harness.app.last_action = None;
+    harness.click(Role::Button, "Fork from here");
+    assert!(matches!(
+        harness.app.last_action,
+        Some(TimelineAction::ForkThread {
+            turn_id: Some(ref tid)
+        }) if tid == "step-4"
+    ));
 }

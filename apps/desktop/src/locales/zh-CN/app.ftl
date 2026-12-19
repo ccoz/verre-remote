@@ -253,3 +253,45 @@ tray-quit = 退出
 notify-approval-title = 需要审批确认
 notify-completed-title = 对话已完成
 notify-failed-title = 会话执行失败
+
+# 历史消息编辑、逐轮分叉与文件检查点恢复（Verre v0.7.5 / v0.7.6）
+item-fork-from-here = 从这里分叉
+thread-fork = 分叉会话
+thread-detach-background-title = 仍有后台任务正在运行
+thread-detach-background-body = 释放进程可能会中断当前后台任务，是否继续释放并编辑？
+history-rollback = 从这里编辑
+history-rewind-files = 恢复文件至此检查点
+history-rollback-title = 从这条消息编辑？
+history-rollback-body = 移除这一轮及之后的对话，文件改动不撤销。
+history-rollback-confirm = 编辑
+history-release-and-edit = 释放进程并编辑
+history-edit-in-branch = 分支编辑
+history-edit-in-branch-title = 在新分支编辑？
+history-edit-in-branch-body = 从此消息前新建分支，原对话与文件改动保留。
+history-edit-in-branch-confirm = 分支编辑
+history-edit-in-new-chat = 在新对话编辑
+history-edit-in-new-chat-title = 在新对话编辑？
+history-edit-in-new-chat-body = 将此消息带入新对话，原对话保留。
+history-edit-in-new-chat-confirm = 新建对话
+history-images-not-restored = 部分图片无法恢复，请重新添加。
+history-rewind-title = 恢复文件？
+history-rewind-body = 受跟踪的文件会恢复到此消息之前的状态，对话内容保留。
+history-checking = 正在检查检查点…
+history-rewind-unavailable = 此消息没有可用的文件检查点。
+history-rewind-no-files = 没有文件会改变。
+history-rewind-file-list = 将恢复的文件（{ $count }）
+history-rewound-skipped = 有些文件的路径上有链接，恢复不安全，已保持原样（{ $count } 个）。
+history-rewind-confirm = 恢复文件
+history-rewound = 文件已恢复
+timeline-copied-message = 已复制消息
+
+# 旁问（/btw）
+drawer-tab-side = 旁问
+side-title = 旁问
+side-placeholder = 提问，不加入对话…
+side-ask = 提问
+side-clear = 清空
+side-empty = 回答会用到这个对话的上下文，但不会写进对话。
+side-command = 旁问一句，不打断当前任务
+side-text-only = 旁问只支持文字。
+side-unsupported = 当前会话或 Agent 不支持旁问。

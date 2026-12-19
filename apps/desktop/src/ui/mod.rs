@@ -1,6 +1,7 @@
 pub mod agent_icons;
 pub mod composer;
 pub mod drawer;
+pub mod history_edit;
 pub mod hosts_dialog;
 pub mod settings_dialog;
 pub mod sidebar;

@@ -7,15 +7,16 @@ use std::{
 use cpui::Waker;
 use tokio::runtime::Runtime;
 use verre_client::{
-    new_client_message_id, parse_pairing_input, ClientNotification, ConnectionState, HttpClient,
-    LocalAlert, RemoteClient, ServerUrl, ThreadTimeline,
+    new_client_message_id, parse_pairing_input, ClientError, ClientNotification, ConnectionState,
+    HttpClient, LocalAlert, RemoteClient, ServerUrl, ThreadTimeline,
 };
 use verre_proto::{
     rpc::{
         AgentMentionsParams, AgentOptionsParams, AgentOptionsResult, AppInfo, FsFindParams,
-        FsListResult, GitDiffResult, GitStatusResult, RemoteStatus, SearchHit, SearchParams,
-        ThreadOpenResult, ThreadRespondParams, ThreadSendParams, ThreadSetOptionParams,
-        ThreadStartParams, ThreadUpdateParams, WorkspaceFileResult,
+        FsListResult, GitDiffResult, GitStatusResult, RemoteStatus, RewindFilesResult, SearchHit,
+        SearchParams, ThreadForkParams, ThreadOpenResult, ThreadRespondParams,
+        ThreadRewindFilesParams, ThreadRollbackParams, ThreadSendParams, ThreadSetOptionParams,
+        ThreadSideQuestionParams, ThreadStartParams, ThreadUpdateParams, WorkspaceFileResult,
     },
     AgentInfo, ContentBlock, MentionTarget, Project, RawEntry, RequestResolution, ThreadSummary,
 };
@@ -70,6 +71,29 @@ pub enum BridgeEvent {
         thread_id: String,
         client_message_id: String,
         result: Result<(), String>,
+    },
+    ThreadForked {
+        host_id: String,
+        result: Result<ThreadSummary, String>,
+        draft: Option<Vec<ContentBlock>>,
+    },
+    ThreadRolledBack {
+        host_id: String,
+        thread_id: String,
+        background_work: bool,
+        result: Result<Box<ThreadOpenResult>, String>,
+        content: Vec<ContentBlock>,
+    },
+    RewindFilesFinished {
+        thread_id: String,
+        user_message_id: String,
+        dry_run: bool,
+        result: Result<RewindFilesResult, String>,
+    },
+    SideQuestionFinished {
+        thread_id: String,
+        question_id: u64,
+        result: Result<String, String>,
     },
     AgentOptionsLoaded {
         agent_id: String,
@@ -739,6 +763,143 @@ impl ClientBridge {
                     },
                 ),
             }
+        });
+    }
+
+    pub fn fork_thread(
+        &self,
+        thread_id: String,
+        turn_id: Option<String>,
+        draft: Option<Vec<ContentBlock>>,
+    ) {
+        let Some((host_id, client)) = self.current_client() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .threads_fork(ThreadForkParams { thread_id, turn_id })
+                .await
+                .map_err(|e| e.to_string());
+            emit_with(
+                &tx,
+                &waker,
+                BridgeEvent::ThreadForked {
+                    host_id,
+                    result,
+                    draft,
+                },
+            );
+        });
+    }
+
+    pub fn rollback_thread(
+        &self,
+        thread_id: String,
+        before_turn_id: String,
+        last_seen_user_message_id: String,
+        content: Vec<ContentBlock>,
+        allow_background_release: bool,
+    ) {
+        let Some((host_id, client)) = self.current_client() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime.spawn(async move {
+            match client
+                .threads_rollback(ThreadRollbackParams {
+                    thread_id: thread_id.clone(),
+                    before_turn_id,
+                    last_seen_user_message_id,
+                    allow_background_release: allow_background_release.then_some(true),
+                })
+                .await
+            {
+                Ok(open) => {
+                    emit_with(
+                        &tx,
+                        &waker,
+                        BridgeEvent::ThreadRolledBack {
+                            host_id,
+                            thread_id,
+                            background_work: false,
+                            result: Ok(Box::new(open)),
+                            content,
+                        },
+                    );
+                }
+                Err(err) => {
+                    let background_work = matches!(err, ClientError::BackgroundWork(_));
+                    emit_with(
+                        &tx,
+                        &waker,
+                        BridgeEvent::ThreadRolledBack {
+                            host_id,
+                            thread_id,
+                            background_work,
+                            result: Err(err.to_string()),
+                            content,
+                        },
+                    );
+                }
+            }
+        });
+    }
+
+    pub fn rewind_files(&self, thread_id: String, user_message_id: String, dry_run: bool) {
+        let Some((_, client)) = self.current_client() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .threads_rewind_files(ThreadRewindFilesParams {
+                    thread_id: thread_id.clone(),
+                    user_message_id: user_message_id.clone(),
+                    dry_run,
+                })
+                .await
+                .map_err(|e| e.to_string());
+            emit_with(
+                &tx,
+                &waker,
+                BridgeEvent::RewindFilesFinished {
+                    thread_id,
+                    user_message_id,
+                    dry_run,
+                    result,
+                },
+            );
+        });
+    }
+
+    pub fn ask_side_question(&self, thread_id: String, question_id: u64, question: String) {
+        let Some((_, client)) = self.current_client() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .threads_side_question(ThreadSideQuestionParams {
+                    thread_id: thread_id.clone(),
+                    question,
+                })
+                .await
+                .map(|r| r.answer)
+                .map_err(|e| e.to_string());
+            emit_with(
+                &tx,
+                &waker,
+                BridgeEvent::SideQuestionFinished {
+                    thread_id,
+                    question_id,
+                    result,
+                },
+            );
         });
     }
 

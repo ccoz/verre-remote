@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use base64::Engine;
 use cpui::{t, Bitmap, Color, IconName, Sizing, Ui};
 use verre_proto::{
@@ -5,13 +7,26 @@ use verre_proto::{
     RawDirection, RawEntry,
 };
 
-use crate::{markdown::render_unified_diff, theme::semantics, ui::format_clock_time};
+use crate::{
+    markdown::{render_markdown, render_unified_diff},
+    theme::semantics,
+    ui::format_clock_time,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawerTab {
     Git,
     File,
     Raw,
+    Side,
+}
+
+#[derive(Debug, Clone)]
+pub struct SideQuestionEntry {
+    pub id: u64,
+    pub question: String,
+    pub answer: Option<String>,
+    pub error: Option<String>,
 }
 
 #[derive(Default)]
@@ -29,6 +44,9 @@ pub struct DrawerState {
     pub raw_entries: Option<Result<Vec<RawEntry>, String>>,
     pub raw_filter: String,
     pub raw_direction: Option<RawDirection>,
+    pub side_questions: HashMap<String, Vec<SideQuestionEntry>>,
+    pub side_drafts: HashMap<String, String>,
+    pub next_side_id: u64,
 }
 
 impl DrawerState {
@@ -39,6 +57,41 @@ impl DrawerState {
     pub fn open_tab(&mut self, tab: DrawerTab) {
         self.open = true;
         self.tab = Some(tab);
+    }
+
+    pub fn push_side_question(&mut self, thread_id: &str, question: String) -> u64 {
+        self.next_side_id += 1;
+        let id = self.next_side_id;
+        self.side_questions
+            .entry(thread_id.to_owned())
+            .or_default()
+            .push(SideQuestionEntry {
+                id,
+                question,
+                answer: None,
+                error: None,
+            });
+        id
+    }
+
+    pub fn settle_side_question(
+        &mut self,
+        thread_id: &str,
+        question_id: u64,
+        result: Result<String, String>,
+    ) {
+        if let Some(entries) = self.side_questions.get_mut(thread_id) {
+            if let Some(entry) = entries.iter_mut().find(|e| e.id == question_id) {
+                match result {
+                    Ok(answer) => entry.answer = Some(answer),
+                    Err(err) => entry.error = Some(err),
+                }
+            }
+        }
+    }
+
+    pub fn clear_side_questions(&mut self, thread_id: &str) {
+        self.side_questions.remove(thread_id);
     }
 
     pub fn set_file_preview(&mut self, result: Result<WorkspaceFileResult, String>) {
@@ -72,6 +125,8 @@ pub enum DrawerAction {
     ReadFile(String),
     SavePdf(String),
     RefreshRaw,
+    AskSideQuestion { thread_id: String, question: String },
+    ClearSideQuestions(String),
 }
 
 pub fn show_drawer(
@@ -79,9 +134,15 @@ pub fn show_drawer(
     state: &mut DrawerState,
     cwd: Option<&str>,
     thread_id: Option<&str>,
+    can_side_question: bool,
 ) -> Option<DrawerAction> {
     let mut action = None;
     let theme = ui.theme();
+    let has_side_entries = thread_id
+        .and_then(|tid| state.side_questions.get(tid))
+        .is_some_and(|list| !list.is_empty());
+    let show_side_tab =
+        can_side_question || has_side_entries || state.active_tab() == DrawerTab::Side;
 
     ui.column()
         .fill()
@@ -98,11 +159,14 @@ pub fn show_drawer(
                 .items_center()
                 .children(|ui| {
                     let mut tab = state.active_tab();
-                    let tabs = [
+                    let mut tabs = vec![
                         (DrawerTab::Git, t!("drawer-tab-git").to_string()),
                         (DrawerTab::File, t!("drawer-tab-file").to_string()),
                         (DrawerTab::Raw, t!("drawer-tab-raw").to_string()),
                     ];
+                    if show_side_tab {
+                        tabs.push((DrawerTab::Side, t!("drawer-tab-side").to_string()));
+                    }
                     if ui.tabs(&mut tab, &tabs).line().changed() {
                         state.tab = Some(tab);
                         action = Some(DrawerAction::SwitchTab(tab));
@@ -137,6 +201,11 @@ pub fn show_drawer(
                 }
                 DrawerTab::Raw => {
                     if let Some(a) = render_raw_tab(ui, state, thread_id) {
+                        action = Some(a);
+                    }
+                }
+                DrawerTab::Side => {
+                    if let Some(a) = render_side_tab(ui, state, thread_id, can_side_question) {
                         action = Some(a);
                     }
                 }
@@ -861,6 +930,185 @@ fn render_raw_tab(
                 });
             }
         });
+
+    action
+}
+
+fn render_side_tab(
+    ui: &mut Ui<'_>,
+    state: &mut DrawerState,
+    thread_id: Option<&str>,
+    can_side_question: bool,
+) -> Option<DrawerAction> {
+    let mut action = None;
+    let theme = ui.theme();
+    let sem = semantics(&theme);
+
+    let Some(tid) = thread_id else {
+        ui.column()
+            .fill()
+            .items_center()
+            .justify_center()
+            .p(20)
+            .children(|ui| {
+                ui.empty(t!("drawer-no-thread"))
+                    .icon(IconName::MessageCircle)
+                    .description(t!("side-empty"))
+                    .children(|_| {});
+            });
+        return None;
+    };
+
+    let entries = state.side_questions.get(tid).cloned().unwrap_or_default();
+    let pending = entries
+        .iter()
+        .any(|e| e.answer.is_none() && e.error.is_none());
+
+    ui.row()
+        .w_fill()
+        .min_w(0)
+        .px(12)
+        .py(8)
+        .gap(8)
+        .items_center()
+        .children(|ui| {
+            ui.icon(IconName::MessageCircle)
+                .size(14)
+                .text_color(theme.muted_foreground);
+            ui.text(t!("side-title"))
+                .font_medium()
+                .text_sm()
+                .truncate()
+                .w_fill();
+            if !entries.is_empty()
+                && ui
+                    .button(t!("side-clear"))
+                    .icon(IconName::Trash)
+                    .icon_only()
+                    .tooltip(t!("side-clear"))
+                    .small()
+                    .ghost()
+                    .disabled(pending)
+                    .clicked()
+            {
+                action = Some(DrawerAction::ClearSideQuestions(tid.to_owned()));
+            }
+        });
+
+    ui.separator();
+
+    ui.scroll()
+        .fill()
+        .min_w(0)
+        .stick_to_end()
+        .p(12)
+        .children(|ui| {
+            if entries.is_empty() {
+                ui.column()
+                    .w_fill()
+                    .py(32)
+                    .px(12)
+                    .items_center()
+                    .justify_center()
+                    .gap(8)
+                    .children(|ui| {
+                        ui.text(if can_side_question {
+                            t!("side-empty").to_string()
+                        } else {
+                            t!("side-unsupported").to_string()
+                        })
+                        .text_sm()
+                        .muted()
+                        .w_fill();
+                    });
+            } else {
+                ui.column().w_fill().min_w(0).gap(14).children(|ui| {
+                    for entry in &entries {
+                        ui.key(entry.id, |ui| {
+                            ui.column().w_fill().min_w(0).gap(8).children(|ui| {
+                                ui.row().w_fill().min_w(0).children(|ui| {
+                                    ui.spacer();
+                                    ui.column()
+                                        .max_w(280)
+                                        .px(12)
+                                        .py(8)
+                                        .bg(sem.user_bubble_bg)
+                                        .rounded(14)
+                                        .children(|ui| {
+                                            ui.text(&entry.question)
+                                                .text_sm()
+                                                .text_color(sem.user_bubble_fg)
+                                                .w_fill()
+                                                .selectable();
+                                        });
+                                });
+
+                                if let Some(answer) = &entry.answer {
+                                    ui.column().w_fill().min_w(0).children(|ui| {
+                                        render_markdown(ui, answer);
+                                    });
+                                } else if let Some(err) = &entry.error {
+                                    ui.alert(err).danger();
+                                } else {
+                                    ui.row().gap(6).items_center().children(|ui| {
+                                        ui.spinner().size(13);
+                                        ui.text(t!("status-streaming")).text_sm().muted();
+                                    });
+                                }
+                            });
+                        });
+                    }
+                });
+            }
+        });
+
+    ui.separator();
+
+    let draft = state.side_drafts.entry(tid.to_owned()).or_default();
+    let can_ask = can_side_question && !pending && !draft.trim().is_empty();
+    let mut trigger_ask = false;
+
+    ui.row()
+        .w_fill()
+        .min_w(0)
+        .p(10)
+        .gap(6)
+        .items_center()
+        .children(|ui| {
+            let placeholder = t!("side-placeholder").to_string();
+            let input = ui
+                .text_input(draft)
+                .placeholder(&placeholder)
+                .small()
+                .disabled(!can_side_question)
+                .w_fill();
+            if input.submitted() && can_ask {
+                trigger_ask = true;
+            }
+            if ui
+                .button(t!("side-ask"))
+                .icon(IconName::ArrowUp)
+                .icon_only()
+                .tooltip(t!("side-ask"))
+                .small()
+                .primary()
+                .disabled(!can_ask)
+                .clicked()
+            {
+                trigger_ask = true;
+            }
+        });
+
+    if trigger_ask {
+        let question = draft.trim().to_owned();
+        draft.clear();
+        if !question.is_empty() {
+            action = Some(DrawerAction::AskSideQuestion {
+                thread_id: tid.to_owned(),
+                question,
+            });
+        }
+    }
 
     action
 }

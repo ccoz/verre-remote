@@ -253,3 +253,45 @@ tray-quit = Quit
 notify-approval-title = Approval needed
 notify-completed-title = Turn completed
 notify-failed-title = Session failed
+
+# History edit, per-turn fork & file rewind (Verre v0.7.5 / v0.7.6)
+item-fork-from-here = Fork from here
+thread-fork = Fork thread
+thread-detach-background-title = Background work is still running
+thread-detach-background-body = Releasing the session may interrupt active background tasks. Release and continue?
+history-rollback = Edit from here
+history-rewind-files = Rewind files to this point
+history-rollback-title = Edit from this message?
+history-rollback-body = Removes this message and later turns. File edits stay on disk.
+history-rollback-confirm = Edit
+history-release-and-edit = Release and edit
+history-edit-in-branch = Edit in new branch
+history-edit-in-branch-title = Edit in a new branch?
+history-edit-in-branch-body = Starts a new branch before this message. Original chat and files stay as is.
+history-edit-in-branch-confirm = Branch & edit
+history-edit-in-new-chat = Edit in new chat
+history-edit-in-new-chat-title = Edit in a new chat?
+history-edit-in-new-chat-body = Opens a new chat with this message. Original chat stays as is.
+history-edit-in-new-chat-confirm = New chat
+history-images-not-restored = Some images could not be restored. Add them again.
+history-rewind-title = Rewind files?
+history-rewind-body = Tracked files return to how they were before this message. The conversation is kept.
+history-checking = Checking checkpoint…
+history-rewind-unavailable = No file checkpoint is available for this message.
+history-rewind-no-files = No files would change.
+history-rewind-file-list = Files to restore ({ $count })
+history-rewound-skipped = Some files were left as they are because a link in their path made restoring them unsafe ({ $count }).
+history-rewind-confirm = Rewind files
+history-rewound = Files rewound
+timeline-copied-message = Message copied
+
+# Side questions (/btw)
+drawer-tab-side = Side
+side-title = Side question
+side-placeholder = Ask without adding to the conversation…
+side-ask = Ask
+side-clear = Clear
+side-empty = Answers use the context of this conversation and stay out of it.
+side-command = Ask a side question without interrupting
+side-text-only = Side questions accept text only.
+side-unsupported = This agent does not support side questions on this session.

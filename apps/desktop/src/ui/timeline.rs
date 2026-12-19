@@ -11,7 +11,10 @@ use verre_proto::{
 use crate::{
     markdown::{render_markdown, render_unified_diff},
     theme::semantics,
-    ui::{draw_agent_badge, draw_brain_icon, format_clock_time, format_duration},
+    ui::{
+        draw_agent_badge, draw_brain_icon, format_clock_time, format_duration,
+        history_edit::{is_native_fork_turn_id, resolve_message_edit_actions, MessageEditAction},
+    },
 };
 
 #[derive(Default)]
@@ -114,7 +117,42 @@ pub enum TimelineAction {
     },
     OpenChildThread(String),
     PreviewFile(String),
-    OpenRawLog,
+    ForkThread {
+        turn_id: Option<String>,
+    },
+    RequestEditMessage {
+        action: MessageEditAction,
+        content: Vec<ContentBlock>,
+        last_user_message_id: Option<String>,
+    },
+    RequestRewindFiles {
+        user_message_id: String,
+    },
+}
+
+struct TurnCapabilities<'a> {
+    can_fork_at_turn: bool,
+    can_fork_whole: bool,
+    can_rewind: bool,
+    last_turn_end_id: Option<&'a str>,
+    last_user_message_id: Option<&'a str>,
+    edit_actions: HashMap<String, MessageEditAction>,
+}
+
+impl TurnCapabilities<'_> {
+    fn fork_for(&self, turn_end: &Item) -> Option<(Option<String>, String)> {
+        if self.can_fork_at_turn && is_native_fork_turn_id(turn_end.turn_id.as_deref()) {
+            return Some((
+                turn_end.turn_id.clone(),
+                t!("item-fork-from-here").to_string(),
+            ));
+        }
+        let is_last_turn = self.last_turn_end_id == Some(turn_end.id.as_str());
+        if self.can_fork_whole && is_last_turn {
+            return Some((None, t!("thread-fork").to_string()));
+        }
+        None
+    }
 }
 
 enum TimelineBlock<'a> {
@@ -290,6 +328,53 @@ pub fn show_timeline(
     let is_running = timeline.thread.status == ThreadStatus::Running;
     let blocks = group_items(&timeline.items, is_running);
 
+    let agent = agents.iter().find(|a| a.id == timeline.thread.agent_id);
+    let idle_and_editable = timeline.thread.resumable
+        && !matches!(
+            timeline.thread.status,
+            ThreadStatus::Running | ThreadStatus::AwaitingInput
+        )
+        && timeline.queue.is_empty()
+        && agent.is_some_and(|a| a.installed && a.error.is_none());
+    let can_fork_at_turn = idle_and_editable && agent.is_some_and(|a| a.capabilities.fork.at_turn);
+    let can_fork_whole = idle_and_editable && agent.is_some_and(|a| a.capabilities.fork.whole);
+    let can_rollback = idle_and_editable
+        && agent.is_some_and(|a| a.capabilities.history_edit.rollback_conversation);
+    let can_branch_edit = !can_rollback && can_fork_at_turn;
+    let can_rewind =
+        idle_and_editable && agent.is_some_and(|a| a.capabilities.history_edit.rewind_files);
+    let last_user_message_id = if can_rollback {
+        timeline
+            .items
+            .iter()
+            .rev()
+            .find(|i| matches!(i.kind, ItemKind::UserMessage { .. }))
+            .map(|i| i.id.as_str())
+    } else {
+        None
+    };
+    let last_turn_end_id = timeline
+        .items
+        .iter()
+        .rev()
+        .find(|i| matches!(i.kind, ItemKind::TurnEnd { .. }))
+        .map(|i| i.id.as_str());
+    let edit_actions = resolve_message_edit_actions(
+        &timeline.items,
+        timeline.has_more,
+        can_rollback,
+        can_branch_edit,
+        last_user_message_id,
+    );
+    let caps = TurnCapabilities {
+        can_fork_at_turn,
+        can_fork_whole,
+        can_rewind,
+        last_turn_end_id,
+        last_user_message_id,
+        edit_actions,
+    };
+
     let scroll_resp = ui.key(("timeline-scroll", &timeline.thread.id), |ui| {
         let mut scroller = ui.scroll().fill().px(24).py(20);
         if stick_to_end {
@@ -365,14 +450,15 @@ pub fn show_timeline(
                             }
                             TimelineBlock::AgentTurn { message, turn_end } => {
                                 ui.key(&message.id, |ui| {
-                                    if let Some(a) = render_agent_turn(ui, message, turn_end) {
+                                    if let Some(a) = render_agent_turn(ui, message, turn_end, &caps)
+                                    {
                                         action = Some(a);
                                     }
                                 });
                             }
                             TimelineBlock::Single(item) => {
                                 ui.key(&item.id, |ui| {
-                                    if let Some(a) = render_single_item(ui, item, drafts) {
+                                    if let Some(a) = render_single_item(ui, item, &caps, drafts) {
                                         action = Some(a);
                                     }
                                 });
@@ -896,6 +982,7 @@ fn render_agent_turn(
     ui: &mut Ui<'_>,
     message: &Item,
     turn_end: Option<&Item>,
+    caps: &TurnCapabilities<'_>,
 ) -> Option<TimelineAction> {
     let mut action = None;
     let ItemKind::AgentMessage { text, streaming } = &message.kind else {
@@ -911,7 +998,7 @@ fn render_agent_turn(
                 ui.text(t!("status-streaming")).text_sm().muted();
             });
         } else {
-            // Subtle muted action row matching Verre desktop: [Copy] [Raw] 15s
+            // Subtle muted action row matching Verre desktop: [Copy] [Fork] 15s
             ui.row().w_fill().gap(4).items_center().children(|ui| {
                 if !text.trim().is_empty()
                     && ui
@@ -927,16 +1014,20 @@ fn render_agent_turn(
                     ui.toast(t!("timeline-copied-response"));
                 }
 
-                if ui
-                    .button(t!("header-raw"))
-                    .icon(IconName::GitBranch)
-                    .icon_only()
-                    .tooltip(t!("drawer-tab-raw"))
-                    .small()
-                    .ghost()
-                    .clicked()
-                {
-                    action = Some(TimelineAction::OpenRawLog);
+                if let Some(end_item) = turn_end {
+                    if let Some((turn_id, label)) = caps.fork_for(end_item) {
+                        if ui
+                            .button(&label)
+                            .icon(IconName::GitFork)
+                            .icon_only()
+                            .tooltip(&label)
+                            .small()
+                            .ghost()
+                            .clicked()
+                        {
+                            action = Some(TimelineAction::ForkThread { turn_id });
+                        }
+                    }
                 }
 
                 if let Some(Item {
@@ -974,6 +1065,7 @@ fn render_agent_turn(
 fn render_single_item(
     ui: &mut Ui<'_>,
     item: &Item,
+    caps: &TurnCapabilities<'_>,
     drafts: &mut QuestionDrafts,
 ) -> Option<TimelineAction> {
     let theme = ui.theme();
@@ -982,44 +1074,122 @@ fn render_single_item(
 
     match &item.kind {
         ItemKind::UserMessage { content } => {
-            // Right-aligned soft sky-blue pill matching Verre desktop
-            ui.row().w_fill().py(4).children(|ui| {
-                ui.spacer();
-                ui.column()
-                    .max_w(580)
-                    .px(16)
-                    .py(10)
-                    .gap(6)
-                    .bg(sem.user_bubble_bg)
-                    .rounded(16)
-                    .children(|ui| {
-                        for (idx, block) in content.iter().enumerate() {
-                            ui.key(idx, |ui| match block {
-                                ContentBlock::Text { text } => {
-                                    ui.text(text)
-                                        .text_color(sem.user_bubble_fg)
-                                        .w_fill()
-                                        .selectable();
-                                }
-                                ContentBlock::File { path, name } => {
-                                    let label = name.as_deref().unwrap_or(path.as_str());
-                                    if ui
-                                        .button(format!("@{label}"))
-                                        .icon(IconName::FileText)
-                                        .small()
-                                        .outline()
-                                        .clicked()
-                                    {
-                                        action = Some(TimelineAction::PreviewFile(path.clone()));
+            // Right-aligned soft sky-blue pill + calm action bar matching Verre desktop
+            let plain_text: String = content
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let edit_action = caps.edit_actions.get(&item.id);
+            let show_actions =
+                !plain_text.trim().is_empty() || caps.can_rewind || edit_action.is_some();
+
+            ui.column().w_fill().py(4).gap(3).children(|ui| {
+                ui.row().w_fill().children(|ui| {
+                    ui.spacer();
+                    ui.column()
+                        .max_w(580)
+                        .px(16)
+                        .py(10)
+                        .gap(6)
+                        .bg(sem.user_bubble_bg)
+                        .rounded(16)
+                        .children(|ui| {
+                            for (idx, block) in content.iter().enumerate() {
+                                ui.key(idx, |ui| match block {
+                                    ContentBlock::Text { text } => {
+                                        ui.text(text)
+                                            .text_color(sem.user_bubble_fg)
+                                            .w_fill()
+                                            .selectable();
                                     }
-                                }
-                                ContentBlock::Image { mime_type, .. } => {
-                                    ui.badge(format!("Image ({mime_type})"))
-                                        .icon(IconName::Image);
-                                }
+                                    ContentBlock::File { path, name } => {
+                                        let label = name.as_deref().unwrap_or(path.as_str());
+                                        if ui
+                                            .button(format!("@{label}"))
+                                            .icon(IconName::FileText)
+                                            .small()
+                                            .outline()
+                                            .clicked()
+                                        {
+                                            action =
+                                                Some(TimelineAction::PreviewFile(path.clone()));
+                                        }
+                                    }
+                                    ContentBlock::Image { mime_type, .. } => {
+                                        ui.badge(format!("Image ({mime_type})"))
+                                            .icon(IconName::Image);
+                                    }
+                                });
+                            }
+                        });
+                });
+
+                if show_actions {
+                    ui.row().w_fill().gap(2).items_center().children(|ui| {
+                        ui.spacer();
+                        if !plain_text.trim().is_empty()
+                            && ui
+                                .button(t!("action-copy"))
+                                .icon(IconName::Copy)
+                                .icon_only()
+                                .tooltip(t!("action-copy"))
+                                .small()
+                                .ghost()
+                                .clicked()
+                        {
+                            ui.copy_text(&plain_text);
+                            ui.toast(t!("timeline-copied-message"));
+                        }
+                        if caps.can_rewind
+                            && ui
+                                .button(t!("history-rewind-files"))
+                                .icon(IconName::History)
+                                .icon_only()
+                                .tooltip(t!("history-rewind-files"))
+                                .small()
+                                .ghost()
+                                .clicked()
+                        {
+                            action = Some(TimelineAction::RequestRewindFiles {
+                                user_message_id: item.id.clone(),
                             });
                         }
+                        if let Some(edit_act) = edit_action {
+                            let label = match edit_act {
+                                MessageEditAction::Rollback { .. } => {
+                                    t!("history-rollback").to_string()
+                                }
+                                MessageEditAction::Fork { .. } => {
+                                    t!("history-edit-in-branch").to_string()
+                                }
+                                MessageEditAction::NewThread => {
+                                    t!("history-edit-in-new-chat").to_string()
+                                }
+                            };
+                            if ui
+                                .button(&label)
+                                .icon(IconName::Edit)
+                                .icon_only()
+                                .tooltip(&label)
+                                .small()
+                                .ghost()
+                                .clicked()
+                            {
+                                action = Some(TimelineAction::RequestEditMessage {
+                                    action: edit_act.clone(),
+                                    content: content.clone(),
+                                    last_user_message_id: caps
+                                        .last_user_message_id
+                                        .map(ToOwned::to_owned),
+                                });
+                            }
+                        }
                     });
+                }
             });
         }
 
@@ -1096,10 +1266,31 @@ fn render_single_item(
             if let Some(ms) = duration_ms {
                 parts.push(format_duration(*ms));
             }
-            if !parts.is_empty() {
-                ui.row().w_fill().py(2).children(|ui| {
-                    ui.text(parts.join(" · ")).text_sm().muted();
-                });
+            let fork_info = caps.fork_for(item);
+            if !parts.is_empty() || fork_info.is_some() {
+                ui.row()
+                    .w_fill()
+                    .py(2)
+                    .gap(4)
+                    .items_center()
+                    .children(|ui| {
+                        if let Some((turn_id, label)) = fork_info {
+                            if ui
+                                .button(&label)
+                                .icon(IconName::GitFork)
+                                .icon_only()
+                                .tooltip(&label)
+                                .small()
+                                .ghost()
+                                .clicked()
+                            {
+                                action = Some(TimelineAction::ForkThread { turn_id });
+                            }
+                        }
+                        if !parts.is_empty() {
+                            ui.text(parts.join(" · ")).text_sm().muted();
+                        }
+                    });
             }
         }
 

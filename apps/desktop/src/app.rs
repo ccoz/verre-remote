@@ -5,19 +5,21 @@ use cpui_desktop::{SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 use cpui_notify::{Notification, Notifications};
 use verre_client::{AlertKind, ConnectionState, ThreadTimeline};
 use verre_proto::{
-    rpc::{AppInfo, SearchHit},
-    AgentInfo, ConfigOption, Project, RateLimit, SlashCommand, ThreadStatus, ThreadSummary,
+    rpc::{AppInfo, RewindFilesResult, SearchHit},
+    AgentInfo, ConfigOption, ContentBlock, Project, RateLimit, SlashCommand, ThreadStatus,
+    ThreadSummary,
 };
 
 use crate::{
     bridge::{BridgeEvent, ClientBridge},
     hosts::{now_ms, AppearancePref, ConfigStore, HostProfile},
     i18n::{apply_language, LanguagePref},
-    theme::{dark_theme, light_theme},
+    theme::{dark_theme, light_theme, semantics},
     ui::{
         composer::{show_composer, ComposerAction, ComposerState, ComposerView, PendingRecovery},
         draw_agent_badge,
         drawer::{show_drawer, DrawerAction, DrawerState, DrawerTab},
+        history_edit::{side_question_of, MessageEditAction},
         hosts_dialog::{show_hosts_dialog, HostsDialogAction, PairFormState, HOSTS_DIALOG_KEY},
         is_quick_chat,
         settings_dialog::{
@@ -29,6 +31,35 @@ use crate::{
         timeline::{show_timeline, QuestionDrafts, TimelineAction, TimelineScrollState},
     },
 };
+
+const EDIT_MESSAGE_DIALOG_KEY: &str = "edit-message-dialog";
+const REWIND_FILES_DIALOG_KEY: &str = "rewind-files-dialog";
+
+#[derive(Debug, Clone)]
+struct PendingEditDialog {
+    thread_id: String,
+    action: MessageEditAction,
+    content: Vec<ContentBlock>,
+    last_user_message_id: Option<String>,
+    busy: bool,
+    background_work: bool,
+}
+
+#[derive(Debug, Clone)]
+enum RewindPhase {
+    Loading,
+    Ready(Option<RewindFilesResult>),
+    Error(String),
+    Skipped(u64),
+}
+
+#[derive(Debug, Clone)]
+struct PendingRewindDialog {
+    thread_id: String,
+    user_message_id: String,
+    phase: RewindPhase,
+    busy: bool,
+}
 
 #[derive(Default)]
 struct NewThreadForm {
@@ -80,10 +111,16 @@ pub struct VerreRemoteApp {
     renaming_thread_id: Option<String>,
     rename_draft: String,
 
-    // Pending toasts from async bridge events
+    // Pending toasts & dialog triggers from async bridge events
     pending_toasts: Vec<(bool, String)>,
     pending_open_hosts_dialog: bool,
     pending_close_hosts_dialog: bool,
+    pending_open_edit_dialog: bool,
+    pending_close_edit_dialog: bool,
+    pending_open_rewind_dialog: bool,
+    pending_close_rewind_dialog: bool,
+    pending_edit: Option<PendingEditDialog>,
+    pending_rewind: Option<PendingRewindDialog>,
     last_visible: bool,
     window_minimized_or_hidden: bool,
     initial_connect_done: bool,
@@ -131,6 +168,12 @@ impl VerreRemoteApp {
             pending_toasts: Vec::new(),
             pending_open_hosts_dialog: false,
             pending_close_hosts_dialog: false,
+            pending_open_edit_dialog: false,
+            pending_close_edit_dialog: false,
+            pending_open_rewind_dialog: false,
+            pending_close_rewind_dialog: false,
+            pending_edit: None,
+            pending_rewind: None,
             last_visible: true,
             window_minimized_or_hidden: false,
             initial_connect_done: false,
@@ -166,6 +209,8 @@ impl VerreRemoteApp {
         self.drawer = DrawerState::default();
         self.settings_state = SettingsState::default();
         self.renaming_thread_id = None;
+        self.pending_edit = None;
+        self.pending_rewind = None;
     }
 
     fn drain_bridge(&mut self) {
@@ -334,6 +379,149 @@ impl VerreRemoteApp {
                         self.request_new_thread_options(false);
                     }
                 }
+                BridgeEvent::ThreadForked {
+                    host_id,
+                    result,
+                    draft,
+                } => {
+                    if Some(host_id.as_str()) != active_id.as_deref() {
+                        continue;
+                    }
+                    if let Some(edit) = self.pending_edit.as_mut() {
+                        edit.busy = false;
+                    }
+                    match result {
+                        Ok(forked) => {
+                            if let Some(pos) = self.threads.iter().position(|t| t.id == forked.id) {
+                                self.threads[pos] = forked.clone();
+                            } else {
+                                self.threads.insert(0, forked.clone());
+                            }
+                            self.creating_new_thread = false;
+                            self.active_thread_id = Some(forked.id.clone());
+                            self.composer.recovery = None;
+                            if let Some(blocks) = draft {
+                                if !self.composer.restore_from_blocks(&blocks) {
+                                    self.pending_toasts.push((
+                                        false,
+                                        t!("history-images-not-restored").to_string(),
+                                    ));
+                                }
+                            }
+                            self.pending_edit = None;
+                            self.pending_close_edit_dialog = true;
+                            if !self.timelines.contains_key(&forked.id) {
+                                self.bridge.open_thread(forked.id);
+                            }
+                        }
+                        Err(err) => {
+                            self.pending_toasts.push((true, err));
+                        }
+                    }
+                }
+                BridgeEvent::ThreadRolledBack {
+                    host_id,
+                    thread_id,
+                    background_work,
+                    result,
+                    content,
+                } => {
+                    if Some(host_id.as_str()) != active_id.as_deref() {
+                        continue;
+                    }
+                    match result {
+                        Ok(open) => {
+                            let cwd = open.thread.cwd.clone();
+                            let tl = ThreadTimeline::from_open(*open);
+                            if let Some(pos) = self.threads.iter().position(|t| t.id == thread_id) {
+                                self.threads[pos] = tl.thread.clone();
+                            }
+                            self.timelines.insert(thread_id.clone(), tl);
+                            if self.active_thread_id.as_deref() == Some(thread_id.as_str())
+                                && !self.composer.restore_from_blocks(&content)
+                            {
+                                self.pending_toasts
+                                    .push((false, t!("history-images-not-restored").to_string()));
+                            }
+                            self.pending_edit = None;
+                            self.pending_close_edit_dialog = true;
+                            if let Some(cwd) = cwd {
+                                if self.drawer.open && self.drawer.active_tab() == DrawerTab::Git {
+                                    self.bridge.load_git_status(cwd);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(edit) = self.pending_edit.as_mut() {
+                                edit.busy = false;
+                                if background_work {
+                                    edit.background_work = true;
+                                }
+                            }
+                            if !background_work {
+                                self.pending_toasts.push((true, err));
+                            }
+                        }
+                    }
+                }
+                BridgeEvent::RewindFilesFinished {
+                    thread_id,
+                    user_message_id,
+                    dry_run,
+                    result,
+                } => {
+                    let matches_active = self.pending_rewind.as_ref().is_some_and(|r| {
+                        r.thread_id == thread_id && r.user_message_id == user_message_id
+                    });
+                    if !matches_active {
+                        continue;
+                    }
+                    if let Some(rewind) = self.pending_rewind.as_mut() {
+                        rewind.busy = false;
+                        match result {
+                            Ok(res) if dry_run => {
+                                rewind.phase = RewindPhase::Ready(Some(res));
+                            }
+                            Ok(res) => {
+                                if !res.can_rewind {
+                                    rewind.phase = RewindPhase::Ready(Some(res));
+                                } else if res.skipped_links > 0 {
+                                    rewind.phase = RewindPhase::Skipped(res.skipped_links);
+                                    if let Some(cwd) = self.current_cwd() {
+                                        if self.drawer.open
+                                            && self.drawer.active_tab() == DrawerTab::Git
+                                        {
+                                            self.bridge.load_git_status(cwd);
+                                        }
+                                    }
+                                } else {
+                                    self.pending_rewind = None;
+                                    self.pending_close_rewind_dialog = true;
+                                    self.pending_toasts
+                                        .push((false, t!("history-rewound").to_string()));
+                                    if let Some(cwd) = self.current_cwd() {
+                                        if self.drawer.open
+                                            && self.drawer.active_tab() == DrawerTab::Git
+                                        {
+                                            self.bridge.load_git_status(cwd);
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                rewind.phase = RewindPhase::Error(err);
+                            }
+                        }
+                    }
+                }
+                BridgeEvent::SideQuestionFinished {
+                    thread_id,
+                    question_id,
+                    result,
+                } => {
+                    self.drawer
+                        .settle_side_question(&thread_id, question_id, result);
+                }
                 BridgeEvent::SearchResults { query, result } => {
                     if self.search_query.trim() == query {
                         match result {
@@ -494,6 +682,26 @@ impl VerreRemoteApp {
         }
     }
 
+    fn active_thread_summary(&self) -> Option<&ThreadSummary> {
+        let tid = self.active_thread_id.as_deref()?;
+        self.timelines
+            .get(tid)
+            .map(|tl| &tl.thread)
+            .or_else(|| self.threads.iter().find(|t| t.id == tid))
+    }
+
+    fn active_thread_can_side_question(&self) -> bool {
+        let Some(summary) = self.active_thread_summary() else {
+            return false;
+        };
+        summary.resumable
+            && self
+                .agents
+                .iter()
+                .find(|a| a.id == summary.agent_id)
+                .is_some_and(|a| a.capabilities.side_question)
+    }
+
     fn open_drawer_tab(&mut self, tab: DrawerTab) {
         self.drawer.open_tab(tab);
         match tab {
@@ -505,7 +713,7 @@ impl VerreRemoteApp {
                     self.bridge.load_git_status(cwd);
                 }
             }
-            DrawerTab::File => {}
+            DrawerTab::File | DrawerTab::Side => {}
             DrawerTab::Raw => {
                 if let Some(tid) = self.active_thread_id.clone() {
                     self.drawer.raw_entries = None;
@@ -704,8 +912,26 @@ impl VerreRemoteApp {
                         }
                     }
 
-                    // Calm icon-only right actions matching Verre desktop: [Git] [Files] [•••]
+                    // Calm icon-only right actions matching Verre desktop: [Git] [Files] [Side?] [•••]
                     // Clicking an active drawer icon again collapses the drawer.
+                    let thread_agent = self
+                        .agents
+                        .iter()
+                        .find(|a| a.id == thread.agent_id)
+                        .cloned();
+                    let can_side = thread.resumable
+                        && thread_agent
+                            .as_ref()
+                            .is_some_and(|a| a.capabilities.side_question);
+                    let can_fork_whole = thread.resumable
+                        && thread_agent
+                            .as_ref()
+                            .is_some_and(|a| a.capabilities.fork.whole);
+                    let thread_idle = !matches!(
+                        thread.status,
+                        ThreadStatus::Running | ThreadStatus::AwaitingInput
+                    );
+
                     if thread.cwd.is_some() {
                         let git_active =
                             self.drawer.open && self.drawer.active_tab() == DrawerTab::Git;
@@ -749,6 +975,30 @@ impl VerreRemoteApp {
                         };
                         if file_clicked {
                             self.toggle_drawer_tab(DrawerTab::File);
+                        }
+                    }
+
+                    if can_side {
+                        let side_active =
+                            self.drawer.open && self.drawer.active_tab() == DrawerTab::Side;
+                        let side_clicked = if side_active {
+                            ui.button(t!("side-title"))
+                                .icon(IconName::MessageCircle)
+                                .icon_only()
+                                .tooltip(t!("side-title"))
+                                .small()
+                                .clicked()
+                        } else {
+                            ui.button(t!("side-title"))
+                                .icon(IconName::MessageCircle)
+                                .icon_only()
+                                .tooltip(t!("side-title"))
+                                .small()
+                                .ghost()
+                                .clicked()
+                        };
+                        if side_clicked {
+                            self.toggle_drawer_tab(DrawerTab::Side);
                         }
                     }
 
@@ -810,6 +1060,23 @@ impl VerreRemoteApp {
                                 );
                             }
                             ui.menu_separator();
+                            if can_fork_whole
+                                && ui
+                                    .menu_item(t!("thread-fork"))
+                                    .icon(IconName::GitFork)
+                                    .disabled(!thread_idle)
+                                    .clicked()
+                            {
+                                self.bridge.fork_thread(thread.id.clone(), None, None);
+                            }
+                            if can_side
+                                && ui
+                                    .menu_item(t!("side-title"))
+                                    .icon(IconName::MessageCircle)
+                                    .clicked()
+                            {
+                                self.toggle_drawer_tab(DrawerTab::Side);
+                            }
                             if ui
                                 .menu_item(t!("drawer-tab-raw"))
                                 .icon(IconName::Terminal)
@@ -870,6 +1137,7 @@ impl VerreRemoteApp {
                 if self.drawer.open {
                     let cwd = self.current_cwd();
                     let tid = self.active_thread_id.clone();
+                    let can_side = self.active_thread_can_side_question();
                     ui.resizable(drawer_width)
                         .size_second()
                         .min(300)
@@ -879,8 +1147,13 @@ impl VerreRemoteApp {
                             self.show_center_body(ui);
                         })
                         .second(|ui| {
-                            *drawer_action =
-                                show_drawer(ui, &mut self.drawer, cwd.as_deref(), tid.as_deref());
+                            *drawer_action = show_drawer(
+                                ui,
+                                &mut self.drawer,
+                                cwd.as_deref(),
+                                tid.as_deref(),
+                                can_side,
+                            );
                         });
                 } else {
                     self.show_center_body(ui);
@@ -1005,8 +1278,50 @@ impl VerreRemoteApp {
                                         self.bridge.read_workspace_file(cwd, path);
                                     }
                                 }
-                                TimelineAction::OpenRawLog => {
-                                    self.toggle_drawer_tab(DrawerTab::Raw);
+                                TimelineAction::ForkThread { turn_id } => {
+                                    self.bridge.fork_thread(tid.clone(), turn_id, None);
+                                }
+                                TimelineAction::RequestEditMessage {
+                                    action,
+                                    content,
+                                    last_user_message_id,
+                                } => {
+                                    self.pending_edit = Some(PendingEditDialog {
+                                        thread_id: tid.clone(),
+                                        action,
+                                        content,
+                                        last_user_message_id,
+                                        busy: false,
+                                        background_work: false,
+                                    });
+                                    self.pending_open_edit_dialog = true;
+                                }
+                                TimelineAction::RequestRewindFiles { user_message_id } => {
+                                    let can_preview = self
+                                        .agents
+                                        .iter()
+                                        .find(|a| a.id == timeline.thread.agent_id)
+                                        .is_some_and(|a| {
+                                            a.capabilities.history_edit.preview_rewind_files
+                                        });
+                                    self.pending_rewind = Some(PendingRewindDialog {
+                                        thread_id: tid.clone(),
+                                        user_message_id: user_message_id.clone(),
+                                        phase: if can_preview {
+                                            RewindPhase::Loading
+                                        } else {
+                                            RewindPhase::Ready(None)
+                                        },
+                                        busy: false,
+                                    });
+                                    self.pending_open_rewind_dialog = true;
+                                    if can_preview {
+                                        self.bridge.rewind_files(
+                                            tid.clone(),
+                                            user_message_id,
+                                            true,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1022,6 +1337,23 @@ impl VerreRemoteApp {
                         } else {
                             &[]
                         };
+                        let can_side_cmd = timeline.thread.resumable
+                            && agent.is_some_and(|a| a.capabilities.side_question)
+                            && !timeline.commands.iter().any(|c| c.name == "btw");
+                        let commands_with_btw: Vec<SlashCommand>;
+                        let effective_commands: &[SlashCommand] = if can_side_cmd {
+                            let mut cmds = timeline.commands.clone();
+                            cmds.push(SlashCommand {
+                                name: "btw".into(),
+                                description: Some(t!("side-command").to_string()),
+                                input_hint: None,
+                                native: Some(false),
+                            });
+                            commands_with_btw = cmds;
+                            &commands_with_btw
+                        } else {
+                            &timeline.commands
+                        };
                         let connected =
                             matches!(self.connection, ConnectionState::Connected { .. });
                         let comp_action = show_composer(
@@ -1035,7 +1367,7 @@ impl VerreRemoteApp {
                                 options: &timeline.options,
                                 selected_overrides: None,
                                 needs_session_for_options: false,
-                                commands: &timeline.commands,
+                                commands: effective_commands,
                                 queue: &timeline.queue,
                                 rate_limits,
                                 has_cwd: timeline.thread.cwd.is_some(),
@@ -1259,6 +1591,32 @@ impl VerreRemoteApp {
         match act {
             ComposerAction::Send => {
                 let content = self.composer.build_content();
+                let can_side_cmd = timeline.thread.resumable
+                    && self
+                        .agents
+                        .iter()
+                        .find(|a| a.id == timeline.thread.agent_id)
+                        .is_some_and(|a| a.capabilities.side_question)
+                    && !timeline.commands.iter().any(|c| c.name == "btw");
+                if can_side_cmd {
+                    if let Some(question) = side_question_of(&content) {
+                        if content
+                            .iter()
+                            .any(|b| matches!(b, ContentBlock::Image { .. }))
+                        {
+                            self.pending_toasts
+                                .push((true, t!("side-text-only").to_string()));
+                            return;
+                        }
+                        self.composer.clear_after_send();
+                        self.drawer.open_tab(DrawerTab::Side);
+                        if !question.is_empty() {
+                            let qid = self.drawer.push_side_question(tid, question.clone());
+                            self.bridge.ask_side_question(tid.to_owned(), qid, question);
+                        }
+                        return;
+                    }
+                }
                 self.composer.sending = true;
                 self.timeline_scroll.request_scroll_to_end();
                 self.bridge
@@ -1374,7 +1732,289 @@ impl VerreRemoteApp {
                     self.bridge.load_raw_log(tid);
                 }
             }
+            DrawerAction::AskSideQuestion {
+                thread_id,
+                question,
+            } => {
+                let qid = self.drawer.push_side_question(&thread_id, question.clone());
+                self.bridge.ask_side_question(thread_id, qid, question);
+            }
+            DrawerAction::ClearSideQuestions(thread_id) => {
+                self.drawer.clear_side_questions(&thread_id);
+            }
         }
+    }
+
+    fn show_edit_message_dialog(&mut self, ui: &mut Ui<'_>) {
+        let Some(snapshot) = self.pending_edit.clone() else {
+            return;
+        };
+        let title = match &snapshot.action {
+            MessageEditAction::Rollback { .. } => {
+                if snapshot.background_work {
+                    t!("thread-detach-background-title").to_string()
+                } else {
+                    t!("history-rollback-title").to_string()
+                }
+            }
+            MessageEditAction::Fork { .. } => t!("history-edit-in-branch-title").to_string(),
+            MessageEditAction::NewThread => t!("history-edit-in-new-chat-title").to_string(),
+        };
+        let body = match &snapshot.action {
+            MessageEditAction::Rollback { .. } => t!("history-rollback-body").to_string(),
+            MessageEditAction::Fork { .. } => t!("history-edit-in-branch-body").to_string(),
+            MessageEditAction::NewThread => t!("history-edit-in-new-chat-body").to_string(),
+        };
+        let confirm_label = match &snapshot.action {
+            MessageEditAction::Rollback { .. } => {
+                if snapshot.background_work {
+                    t!("history-release-and-edit").to_string()
+                } else {
+                    t!("history-rollback-confirm").to_string()
+                }
+            }
+            MessageEditAction::Fork { .. } => t!("history-edit-in-branch-confirm").to_string(),
+            MessageEditAction::NewThread => t!("history-edit-in-new-chat-confirm").to_string(),
+        };
+        let is_destructive = matches!(snapshot.action, MessageEditAction::Rollback { .. })
+            && snapshot.background_work;
+
+        let mut cancel_clicked = false;
+        let mut confirm_clicked = false;
+
+        ui.dialog(EDIT_MESSAGE_DIALOG_KEY)
+            .title(&title)
+            .children(|ui| {
+                ui.column().w_fill().gap(14).children(|ui| {
+                    if is_destructive {
+                        ui.alert(t!("thread-detach-background-body")).warning();
+                    }
+                    ui.text(&body).text_sm().muted().w_fill();
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.spacer();
+                        if ui
+                            .button(t!("action-cancel"))
+                            .ghost()
+                            .disabled(snapshot.busy)
+                            .clicked()
+                        {
+                            cancel_clicked = true;
+                        }
+                        let btn = ui.button(&confirm_label).disabled(snapshot.busy);
+                        let clicked = if is_destructive {
+                            btn.danger().clicked()
+                        } else {
+                            btn.primary().clicked()
+                        };
+                        if clicked {
+                            confirm_clicked = true;
+                        }
+                    });
+                });
+            });
+
+        if cancel_clicked {
+            self.pending_edit = None;
+            ui.close_dialog(EDIT_MESSAGE_DIALOG_KEY);
+        } else if confirm_clicked {
+            match snapshot.action {
+                MessageEditAction::Rollback { turn_id } => {
+                    if let Some(last_id) = snapshot.last_user_message_id {
+                        if let Some(edit) = self.pending_edit.as_mut() {
+                            edit.busy = true;
+                        }
+                        self.bridge.rollback_thread(
+                            snapshot.thread_id,
+                            turn_id,
+                            last_id,
+                            snapshot.content,
+                            snapshot.background_work,
+                        );
+                    } else {
+                        self.pending_edit = None;
+                        ui.close_dialog(EDIT_MESSAGE_DIALOG_KEY);
+                    }
+                }
+                MessageEditAction::Fork { turn_id } => {
+                    if let Some(edit) = self.pending_edit.as_mut() {
+                        edit.busy = true;
+                    }
+                    self.bridge.fork_thread(
+                        snapshot.thread_id,
+                        Some(turn_id),
+                        Some(snapshot.content),
+                    );
+                }
+                MessageEditAction::NewThread => {
+                    let summary = self
+                        .timelines
+                        .get(&snapshot.thread_id)
+                        .map(|tl| tl.thread.clone())
+                        .or_else(|| {
+                            self.threads
+                                .iter()
+                                .find(|t| t.id == snapshot.thread_id)
+                                .cloned()
+                        });
+                    self.pending_edit = None;
+                    ui.close_dialog(EDIT_MESSAGE_DIALOG_KEY);
+                    if let Some(summary) = summary {
+                        let cwd = summary
+                            .cwd
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        self.new_thread.agent_id = summary.agent_id;
+                        self.start_new_thread_flow(cwd);
+                        if !self.composer.restore_from_blocks(&snapshot.content) {
+                            self.pending_toasts
+                                .push((false, t!("history-images-not-restored").to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn show_rewind_files_dialog(&mut self, ui: &mut Ui<'_>) {
+        let Some(snapshot) = self.pending_rewind.clone() else {
+            return;
+        };
+        let theme = ui.theme();
+        let sem = semantics(&theme);
+
+        let title = match &snapshot.phase {
+            RewindPhase::Skipped(_) => t!("history-rewound").to_string(),
+            _ => t!("history-rewind-title").to_string(),
+        };
+        let preview = match &snapshot.phase {
+            RewindPhase::Ready(res) => res.as_ref(),
+            _ => None,
+        };
+        let failure: Option<String> = match &snapshot.phase {
+            RewindPhase::Error(msg) => Some(msg.clone()),
+            RewindPhase::Ready(Some(res)) if !res.can_rewind => Some(
+                res.error
+                    .clone()
+                    .unwrap_or_else(|| t!("history-rewind-unavailable").to_string()),
+            ),
+            _ => None,
+        };
+        let ready = matches!(snapshot.phase, RewindPhase::Ready(_)) && failure.is_none();
+
+        let mut close_clicked = false;
+        let mut confirm_clicked = false;
+
+        ui.dialog(REWIND_FILES_DIALOG_KEY)
+            .title(&title)
+            .children(|ui| {
+                ui.column().w_fill().gap(12).children(|ui| {
+                    if ready {
+                        ui.text(t!("history-rewind-body"))
+                            .text_sm()
+                            .muted()
+                            .w_fill();
+                    }
+                    match &snapshot.phase {
+                        RewindPhase::Loading => {
+                            ui.row().gap(8).items_center().children(|ui| {
+                                ui.spinner().size(14);
+                                ui.text(t!("history-checking")).text_sm().muted();
+                            });
+                        }
+                        RewindPhase::Skipped(count) => {
+                            ui.alert(t!("history-rewound-skipped", count = *count))
+                                .warning();
+                        }
+                        _ if failure.is_some() => {
+                            if let Some(msg) = &failure {
+                                ui.alert(msg).danger();
+                            }
+                        }
+                        RewindPhase::Ready(Some(res)) => {
+                            if res.files_changed.is_empty() {
+                                ui.text(t!("history-rewind-no-files"))
+                                    .text_sm()
+                                    .muted()
+                                    .w_fill();
+                            } else {
+                                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                    ui.text(t!(
+                                        "history-rewind-file-list",
+                                        count = res.files_changed.len()
+                                    ))
+                                    .text_sm()
+                                    .muted();
+                                    ui.spacer();
+                                    if res.insertions.unwrap_or(0) > 0
+                                        || res.deletions.unwrap_or(0) > 0
+                                    {
+                                        ui.text(format!("+{}", res.insertions.unwrap_or(0)))
+                                            .mono()
+                                            .text_sm()
+                                            .text_color(sem.diff_add_fg);
+                                        ui.text(format!("-{}", res.deletions.unwrap_or(0)))
+                                            .mono()
+                                            .text_sm()
+                                            .text_color(sem.diff_del_fg);
+                                    }
+                                });
+                                ui.scroll()
+                                    .w_fill()
+                                    .max_h(200)
+                                    .p(8)
+                                    .bg(theme.muted)
+                                    .rounded(8)
+                                    .children(|ui| {
+                                        ui.column().w_fill().gap(3).children(|ui| {
+                                            for file in &res.files_changed {
+                                                ui.text(file).mono().text_sm().truncate().w_fill();
+                                            }
+                                        });
+                                    });
+                            }
+                        }
+                        RewindPhase::Ready(None) | RewindPhase::Error(_) => {}
+                    }
+
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.spacer();
+                        if ready {
+                            if ui
+                                .button(t!("action-cancel"))
+                                .ghost()
+                                .disabled(snapshot.busy)
+                                .clicked()
+                            {
+                                close_clicked = true;
+                            }
+                            if ui
+                                .button(t!("history-rewind-confirm"))
+                                .primary()
+                                .disabled(snapshot.busy)
+                                .clicked()
+                            {
+                                confirm_clicked = true;
+                            }
+                        } else if ui.button(t!("action-close")).ghost().clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            });
+
+        if close_clicked {
+            self.pending_rewind = None;
+            ui.close_dialog(REWIND_FILES_DIALOG_KEY);
+        } else if confirm_clicked {
+            if let Some(rewind) = self.pending_rewind.as_mut() {
+                rewind.busy = true;
+            }
+            self.bridge
+                .rewind_files(snapshot.thread_id, snapshot.user_message_id, false);
+        }
+        let _ = preview;
     }
 }
 
@@ -1555,6 +2195,18 @@ impl App for VerreRemoteApp {
         if std::mem::take(&mut self.pending_close_hosts_dialog) {
             ui.close_dialog(HOSTS_DIALOG_KEY);
         }
+        if std::mem::take(&mut self.pending_open_edit_dialog) {
+            ui.open_dialog(EDIT_MESSAGE_DIALOG_KEY);
+        }
+        if std::mem::take(&mut self.pending_close_edit_dialog) {
+            ui.close_dialog(EDIT_MESSAGE_DIALOG_KEY);
+        }
+        if std::mem::take(&mut self.pending_open_rewind_dialog) {
+            ui.open_dialog(REWIND_FILES_DIALOG_KEY);
+        }
+        if std::mem::take(&mut self.pending_close_rewind_dialog) {
+            ui.close_dialog(REWIND_FILES_DIALOG_KEY);
+        }
 
         for (danger, msg) in std::mem::take(&mut self.pending_toasts) {
             if danger {
@@ -1666,6 +2318,8 @@ impl App for VerreRemoteApp {
         }
 
         // Modals
+        self.show_edit_message_dialog(ui);
+        self.show_rewind_files_dialog(ui);
         let hosts_snapshot = self.config_store.config.hosts.clone();
         let active_id_snapshot = self.config_store.config.active_host_id.clone();
         if let Some(act) = show_hosts_dialog(

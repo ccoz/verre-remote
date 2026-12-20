@@ -331,5 +331,27 @@ thread-deleted = 已删除对话
 sidebar-pin-project = 置顶项目
 sidebar-unpin-project = 取消置顶项目
 sidebar-archive-all-project = 归档此项目全部会话
+sidebar-add-project = 添加项目
 action-retry = 重试
 action-loading = 加载中…
+
+# Verre v0.7.7–v0.7.9 同步与新建项目 / 文件夹浏览器
+item-subagent = 子代理
+item-raw-tool = 原始数据（{ $name }）
+new-thread-title = 新建会话
+composer-quick-chat = 快速对话
+composer-project-search = 项目…
+composer-no-projects = 未找到匹配的项目
+composer-add-folder = 添加文件夹…
+composer-no-agents = 未检测到可用 Agent
+composer-needs-sign-in = 需要登录
+composer-refresh-agents = 刷新 Agent
+remote-add-folder-local = 需要主机管理权限配对码才能添加远程主机目录
+folder-title = 选择文件夹
+folder-choose = 选择此文件夹
+folder-up = 上一级
+folder-drives = 输入远程主机路径或驱动器
+folder-empty = 空文件夹
+folder-path = 路径
+project-added-toast = 已添加项目 { $name }
+project-add-failed = 添加项目失败：{ $error }

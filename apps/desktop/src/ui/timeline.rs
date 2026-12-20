@@ -14,6 +14,7 @@ use crate::{
     ui::{
         draw_agent_badge, draw_brain_icon, format_clock_time, format_duration,
         history_edit::{is_native_fork_turn_id, resolve_message_edit_actions, MessageEditAction},
+        subagent::{subagent_activity, subagent_items},
     },
 };
 
@@ -25,6 +26,8 @@ pub struct QuestionDrafts {
     pub expanded_step_groups: HashSet<String>,
     /// Tracks which individual reasoning/tool rows inside a step-group are expanded (`item_id`).
     pub expanded_steps: HashSet<String>,
+    /// Tracks which tool calls have their raw input/output JSON panel expanded (`item_id`).
+    pub expanded_raw_io: HashSet<String>,
 }
 
 /// Manages in-thread find state (`Ctrl+F` / `threads.find`).
@@ -320,7 +323,9 @@ fn folded_preamble_ids(items: &[Item], running: bool) -> HashSet<&str> {
 fn is_foldable(item: &Item, preambles: &HashSet<&str>) -> bool {
     match &item.kind {
         ItemKind::Reasoning { .. } => true,
-        ItemKind::ToolCall(call) => call.child_thread_ids.is_empty(),
+        ItemKind::ToolCall(call) => {
+            call.child_thread_ids.is_empty() && subagent_items(call, item.ordinal).is_none()
+        }
         ItemKind::Notice {
             level: NoticeLevel::Info,
             ..
@@ -344,7 +349,10 @@ fn group_items(items: &[Item], running: bool) -> Vec<TimelineBlock<'_>> {
             blocks.push(TimelineBlock::StepGroup(group));
         } else {
             match &items[i].kind {
-                ItemKind::ToolCall(call) if !call.child_thread_ids.is_empty() => {
+                ItemKind::ToolCall(call)
+                    if !call.child_thread_ids.is_empty()
+                        || subagent_items(call, items[i].ordinal).is_some() =>
+                {
                     blocks.push(TimelineBlock::DelegatedCall(&items[i]));
                     i += 1;
                 }
@@ -1047,10 +1055,12 @@ fn render_step_group(
                     for item in steps {
                         ui.key(&item.id, |ui| match &item.kind {
                             ItemKind::Reasoning { text, streaming } => {
-                                render_reasoning_row(ui, item, text, *streaming, drafts);
+                                render_reasoning_row(ui, &item.id, item, text, *streaming, drafts);
                             }
                             ItemKind::ToolCall(call) => {
-                                if let Some(a) = render_worklog_tool_row(ui, item, call, drafts) {
+                                if let Some(a) = render_worklog_tool_row(
+                                    ui, &item.id, item, call, drafts, true, 0,
+                                ) {
                                     action = Some(a);
                                 }
                             }
@@ -1090,13 +1100,14 @@ fn render_step_group(
 
 fn render_reasoning_row(
     ui: &mut Ui<'_>,
+    state_key: &str,
     item: &Item,
     text: &str,
     streaming: bool,
     drafts: &mut QuestionDrafts,
 ) {
     let theme = ui.theme();
-    let expanded = drafts.expanded_steps.contains(&item.id);
+    let expanded = drafts.expanded_steps.contains(state_key);
     let preview = first_line_preview(text);
 
     ui.column().w_fill().gap(4).children(|ui| {
@@ -1141,9 +1152,9 @@ fn render_reasoning_row(
 
         if resp.clicked() {
             if expanded {
-                drafts.expanded_steps.remove(&item.id);
+                drafts.expanded_steps.remove(state_key);
             } else {
-                drafts.expanded_steps.insert(item.id.clone());
+                drafts.expanded_steps.insert(state_key.to_owned());
             }
         }
 
@@ -1176,7 +1187,7 @@ fn render_delegated_call(
     };
 
     ui.column().w_fill().gap(6).children(|ui| {
-        if let Some(a) = render_worklog_tool_row(ui, item, call, drafts) {
+        if let Some(a) = render_worklog_tool_row(ui, &item.id, item, call, drafts, true, 0) {
             action = Some(a);
         }
 
@@ -1568,16 +1579,33 @@ fn render_single_item(
 
 fn render_worklog_tool_row(
     ui: &mut Ui<'_>,
+    state_key: &str,
     item: &Item,
     call: &ToolCall,
     drafts: &mut QuestionDrafts,
+    allow_live: bool,
+    depth: u8,
 ) -> Option<TimelineAction> {
     let mut action = None;
     let theme = ui.theme();
     let sem = semantics(&theme);
-    let expanded = drafts.expanded_steps.contains(&item.id);
-    let running = matches!(call.status, ToolStatus::Pending | ToolStatus::InProgress);
+    let expanded = drafts.expanded_steps.contains(state_key);
+    let running = allow_live && matches!(call.status, ToolStatus::Pending | ToolStatus::InProgress);
     let failed = matches!(call.status, ToolStatus::Failed);
+    let steps = if depth < 4 {
+        subagent_items(call, item.ordinal)
+    } else {
+        None
+    };
+    let activity = if let Some(ref s) = steps {
+        if !expanded && running {
+            subagent_activity(s)
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
     let expandable = !call.content.is_empty()
         || !call.locations.is_empty()
         || call.input.is_some()
@@ -1630,11 +1658,30 @@ fn render_worklog_tool_row(
                     ui.icon(icon).size(14).text_color(icon_color);
                 }
 
-                ui.text(title)
-                    .text_sm()
-                    .text_color(label_color)
-                    .truncate()
-                    .w_fill();
+                if steps.is_some() {
+                    ui.text(t!("item-subagent"))
+                        .text_sm()
+                        .font_medium()
+                        .text_color(theme.foreground.alpha(0.85));
+                }
+
+                if activity.is_empty() {
+                    ui.text(title)
+                        .text_sm()
+                        .text_color(label_color)
+                        .truncate()
+                        .w_fill();
+                } else {
+                    ui.row()
+                        .w_fill()
+                        .min_w(0)
+                        .gap(6)
+                        .items_center()
+                        .children(|ui| {
+                            ui.text(title).text_sm().text_color(label_color).truncate();
+                            ui.text(&activity).text_sm().muted().truncate().w_fill();
+                        });
+                }
 
                 if diff_add > 0 || diff_del > 0 {
                     ui.row().gap(3).items_center().children(|ui| {
@@ -1651,6 +1698,12 @@ fn render_worklog_tool_row(
                                 .text_color(sem.diff_del_fg);
                         }
                     });
+                }
+
+                if matches!(call.status, ToolStatus::Cancelled) {
+                    ui.text(t!("timeline-cancelled")).text_sm().muted();
+                } else if failed {
+                    ui.icon(IconName::Close).size(12).text_color(theme.danger);
                 }
 
                 if let Some(ts) = item.ts {
@@ -1673,13 +1726,19 @@ fn render_worklog_tool_row(
 
         if expandable && resp.clicked() {
             if expanded {
-                drafts.expanded_steps.remove(&item.id);
+                drafts.expanded_steps.remove(state_key);
             } else {
-                drafts.expanded_steps.insert(item.id.clone());
+                drafts.expanded_steps.insert(state_key.to_owned());
             }
         }
 
         if expanded && expandable {
+            let has_subagent_steps = steps.as_ref().is_some_and(|s| !s.is_empty());
+            // Hide duplicate call.content when nested subagent steps are shown, UNLESS the call
+            // failed (so the user still sees why the subagent failed, matching Verre v0.7.7).
+            let show_content = !has_subagent_steps || failed;
+            let show_raw = drafts.expanded_raw_io.contains(state_key);
+
             ui.column().w_fill().pl(24).pr(6).pb(6).children(|ui| {
                 ui.column()
                     .w_fill()
@@ -1688,6 +1747,71 @@ fn render_worklog_tool_row(
                     .bg(theme.muted)
                     .rounded(8)
                     .children(|ui| {
+                        if let Some(ref nested_steps) = steps {
+                            if !nested_steps.is_empty() {
+                                let subagent_live =
+                                    allow_live && call.status == ToolStatus::InProgress;
+                                ui.scroll().w_fill().max_h(384).children(|ui| {
+                                    ui.row().w_fill().gap(8).children(|ui| {
+                                        ui.column().w(1).h_fill().bg(theme.border).children(|_| {});
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            for step in nested_steps {
+                                                let nested_key =
+                                                    format!("{state_key}::{}", step.id);
+                                                ui.key(&nested_key, |ui| match &step.kind {
+                                                    ItemKind::AgentMessage { text, .. } => {
+                                                        ui.column().w_fill().px(4).py(3).children(
+                                                            |ui| {
+                                                                render_markdown(ui, text);
+                                                            },
+                                                        );
+                                                    }
+                                                    ItemKind::Reasoning { text, streaming } => {
+                                                        render_reasoning_row(
+                                                            ui,
+                                                            &nested_key,
+                                                            step,
+                                                            text,
+                                                            subagent_live && *streaming,
+                                                            drafts,
+                                                        );
+                                                    }
+                                                    ItemKind::ToolCall(nested_call) => {
+                                                        if let Some(a) = render_worklog_tool_row(
+                                                            ui,
+                                                            &nested_key,
+                                                            step,
+                                                            nested_call,
+                                                            drafts,
+                                                            subagent_live,
+                                                            depth + 1,
+                                                        ) {
+                                                            action = Some(a);
+                                                        }
+                                                    }
+                                                    ItemKind::Notice { level, text, .. } => {
+                                                        let alert = ui.alert(text);
+                                                        match level {
+                                                            NoticeLevel::Info => {
+                                                                alert.primary();
+                                                            }
+                                                            NoticeLevel::Warning => {
+                                                                alert.warning();
+                                                            }
+                                                            NoticeLevel::Error => {
+                                                                alert.danger();
+                                                            }
+                                                        }
+                                                    }
+                                                    _ => {}
+                                                });
+                                            }
+                                        });
+                                    });
+                                });
+                            }
+                        }
+
                         if !call.locations.is_empty() {
                             ui.flow().w_fill().gap(6).children(|ui| {
                                 for (idx, loc) in call.locations.iter().enumerate() {
@@ -1711,81 +1835,108 @@ fn render_worklog_tool_row(
                             });
                         }
 
-                        for (idx, content) in call.content.iter().enumerate() {
-                            ui.key(idx, |ui| match content {
-                                ToolContent::Text { text } => {
-                                    ui.scroll().w_fill().max_h(220).both_axes().children(|ui| {
-                                        ui.text(text).mono().text_sm().selectable();
-                                    });
-                                }
-                                ToolContent::Terminal {
-                                    command,
-                                    output,
-                                    exit_code,
-                                    ..
-                                } => {
-                                    if let Some(cmd) = command {
-                                        ui.text(format!("$ {cmd}"))
-                                            .mono()
-                                            .text_sm()
-                                            .font_semibold()
-                                            .w_fill()
-                                            .selectable();
-                                    }
-                                    if !output.is_empty() {
+                        if show_content {
+                            for (idx, content) in call.content.iter().enumerate() {
+                                ui.key(idx, |ui| match content {
+                                    ToolContent::Text { text } => {
                                         ui.scroll().w_fill().max_h(220).both_axes().children(
                                             |ui| {
-                                                ui.text(output).mono().text_sm().selectable();
+                                                ui.text(text).mono().text_sm().selectable();
                                             },
                                         );
                                     }
-                                    if let Some(code) = exit_code {
-                                        ui.text(format!("exit {code}")).text_sm().muted().mono();
-                                    }
-                                }
-                                ToolContent::Diff {
-                                    path,
-                                    unified,
-                                    old_text,
-                                    new_text,
-                                } => {
-                                    ui.text(path).mono().text_sm().font_semibold().truncate();
-                                    if let Some(diff) = unified {
-                                        ui.scroll().w_fill().max_h(260).both_axes().children(
-                                            |ui| {
-                                                render_unified_diff(ui, diff);
-                                            },
-                                        );
-                                    } else {
-                                        if let Some(old) = old_text {
-                                            ui.text(format!("- {old}")).mono().text_sm().muted();
+                                    ToolContent::Terminal {
+                                        command,
+                                        output,
+                                        exit_code,
+                                        ..
+                                    } => {
+                                        if let Some(cmd) = command {
+                                            ui.text(format!("$ {cmd}"))
+                                                .mono()
+                                                .text_sm()
+                                                .font_semibold()
+                                                .w_fill()
+                                                .selectable();
                                         }
-                                        if let Some(new) = new_text {
-                                            ui.text(format!("+ {new}")).mono().text_sm();
+                                        if !output.is_empty() {
+                                            ui.scroll().w_fill().max_h(220).both_axes().children(
+                                                |ui| {
+                                                    ui.text(output).mono().text_sm().selectable();
+                                                },
+                                            );
+                                        }
+                                        if let Some(code) = exit_code {
+                                            ui.text(format!("exit {code}"))
+                                                .text_sm()
+                                                .muted()
+                                                .mono();
                                         }
                                     }
-                                }
-                                ToolContent::Image { mime_type, .. } => {
-                                    ui.badge(format!("Tool image ({mime_type})"));
-                                }
-                            });
+                                    ToolContent::Diff {
+                                        path,
+                                        unified,
+                                        old_text,
+                                        new_text,
+                                    } => {
+                                        ui.text(path).mono().text_sm().font_semibold().truncate();
+                                        if let Some(diff) = unified {
+                                            ui.scroll().w_fill().max_h(260).both_axes().children(
+                                                |ui| {
+                                                    render_unified_diff(ui, diff);
+                                                },
+                                            );
+                                        } else {
+                                            if let Some(old) = old_text {
+                                                ui.text(format!("- {old}"))
+                                                    .mono()
+                                                    .text_sm()
+                                                    .muted();
+                                            }
+                                            if let Some(new) = new_text {
+                                                ui.text(format!("+ {new}")).mono().text_sm();
+                                            }
+                                        }
+                                    }
+                                    ToolContent::Image { mime_type, .. } => {
+                                        ui.badge(format!("Tool image ({mime_type})"));
+                                    }
+                                });
+                            }
                         }
 
-                        if call.content.is_empty() {
-                            if let Some(input) = &call.input {
-                                if let Ok(pretty) = serde_json::to_string_pretty(input) {
-                                    ui.text("Input").text_sm().muted();
-                                    ui.scroll().w_fill().max_h(180).both_axes().children(|ui| {
-                                        ui.text(pretty).mono().text_sm().selectable();
-                                    });
+                        if call.input.is_some() || call.output.is_some() {
+                            let auto_show_raw = call.content.is_empty() && !has_subagent_steps;
+                            if show_raw || auto_show_raw {
+                                if let Some(input) = &call.input {
+                                    if let Ok(pretty) = serde_json::to_string_pretty(input) {
+                                        ui.text("Input").text_sm().muted();
+                                        ui.scroll().w_fill().max_h(180).both_axes().children(
+                                            |ui| {
+                                                ui.text(pretty).mono().text_sm().selectable();
+                                            },
+                                        );
+                                    }
                                 }
-                            }
-                            if let Some(output) = &call.output {
-                                if let Ok(pretty) = serde_json::to_string_pretty(output) {
-                                    ui.text("Output").text_sm().muted();
-                                    ui.scroll().w_fill().max_h(180).both_axes().children(|ui| {
-                                        ui.text(pretty).mono().text_sm().selectable();
-                                    });
+                                if let Some(output) = &call.output {
+                                    if let Ok(pretty) = serde_json::to_string_pretty(output) {
+                                        ui.text("Output").text_sm().muted();
+                                        ui.scroll().w_fill().max_h(180).both_axes().children(
+                                            |ui| {
+                                                ui.text(pretty).mono().text_sm().selectable();
+                                            },
+                                        );
+                                    }
+                                }
+                            } else {
+                                let tool_label = call.name.as_deref().unwrap_or("tool");
+                                if ui
+                                    .button(t!("item-raw-tool", name = tool_label))
+                                    .small()
+                                    .ghost()
+                                    .clicked()
+                                {
+                                    drafts.expanded_raw_io.insert(state_key.to_owned());
                                 }
                             }
                         }

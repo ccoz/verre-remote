@@ -219,6 +219,18 @@ pub fn draw_agent_icon(ui: &mut Ui<'_>, agent_id: &str, size: f32) {
             "pi" => {
                 stroke_24(p, "M4.5 7.5h15M9 7.5v9.5M15 7.5v9.5", 2.0, fg);
             }
+            "trae" => {
+                let c = if dark {
+                    Color::hex(0xf87171)
+                } else {
+                    Color::hex(0xef4444)
+                };
+                rounded_rect_24(p, 4.0, 4.0, 16.0, 16.0, 4.0, 2.1, c);
+                stroke_24(p, "M8.5 9h7M12 9v6.5", 2.1, c);
+            }
+            "rovo" => {
+                stroke_24(p, "M6 20V4h7a4.5 4.5 0 0 1 0 9H6m6 0 6 7", 2.2, fg);
+            }
             _ => {
                 // Lucide BotIcon fallback for custom ACP commands
                 stroke_24(p, "M12 8V4H8", 2.0, muted);

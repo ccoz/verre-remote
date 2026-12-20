@@ -19,18 +19,25 @@ use crate::{
     i18n::{apply_language, LanguagePref},
     theme::{dark_theme, light_theme, semantics},
     ui::{
-        composer::{show_composer, ComposerAction, ComposerState, ComposerView, PendingRecovery},
-        draw_agent_badge,
+        composer::{
+            show_composer, ComposerAction, ComposerState, ComposerView, NewThreadComposerControls,
+            PendingRecovery,
+        },
+        draw_agent_badge, draw_project_monogram,
         drawer::{show_drawer, DrawerAction, DrawerState, DrawerTab},
+        folder_browser::{
+            show_folder_browser, FolderBrowserAction, FolderBrowserState, FolderBrowserTarget,
+            FOLDER_BROWSER_DIALOG_KEY,
+        },
         history_edit::{side_question_of, MessageEditAction},
         hosts_dialog::{show_hosts_dialog, HostsDialogAction, PairFormState, HOSTS_DIALOG_KEY},
-        is_quick_chat,
+        is_quick_chat, normalize_path,
         settings_dialog::{
             show_settings_dialog, SettingsAction, SettingsState, SETTINGS_DIALOG_KEY,
         },
         short_path,
         sidebar::{show_sidebar, SidebarAction, SidebarView},
-        status_label,
+        status_label, tilde_path,
         timeline::{
             format_resume_command, format_thread_as_markdown, show_timeline, QuestionDrafts,
             ThreadFindState, TimelineAction, TimelineScrollState,
@@ -81,6 +88,7 @@ struct PendingRewindDialog {
 struct NewThreadForm {
     agent_id: String,
     cwd: String,
+    project_search: String,
     options: Vec<ConfigOption>,
     commands: Vec<SlashCommand>,
     selected_options: BTreeMap<String, String>,
@@ -123,6 +131,7 @@ pub struct VerreRemoteApp {
     pub(crate) drawer: DrawerState,
     pub(crate) pair_form: PairFormState,
     pub(crate) settings_state: SettingsState,
+    pub(crate) folder_browser: FolderBrowserState,
 
     // Inline thread rename state
     renaming_thread_id: Option<String>,
@@ -132,6 +141,8 @@ pub struct VerreRemoteApp {
     pending_toasts: Vec<(bool, String)>,
     pending_open_hosts_dialog: bool,
     pending_close_hosts_dialog: bool,
+    pending_open_folder_browser: bool,
+    pending_close_folder_browser: bool,
     pending_open_edit_dialog: bool,
     pending_close_edit_dialog: bool,
     pending_open_rewind_dialog: bool,
@@ -185,11 +196,14 @@ impl VerreRemoteApp {
             drawer: DrawerState::default(),
             pair_form: PairFormState::default(),
             settings_state: SettingsState::default(),
+            folder_browser: FolderBrowserState::default(),
             renaming_thread_id: None,
             rename_draft: String::new(),
             pending_toasts: Vec::new(),
             pending_open_hosts_dialog: false,
             pending_close_hosts_dialog: false,
+            pending_open_folder_browser: false,
+            pending_close_folder_browser: false,
             pending_open_edit_dialog: false,
             pending_close_edit_dialog: false,
             pending_open_rewind_dialog: false,
@@ -234,6 +248,7 @@ impl VerreRemoteApp {
         self.new_thread = NewThreadForm::default();
         self.drawer = DrawerState::default();
         self.settings_state = SettingsState::default();
+        self.folder_browser = FolderBrowserState::default();
         self.renaming_thread_id = None;
         self.pending_edit = None;
         self.pending_rewind = None;
@@ -269,10 +284,27 @@ impl VerreRemoteApp {
                     threads,
                 } => {
                     if active_id.as_deref() == Some(host_id.as_str()) {
+                        let prev_selected_installed = self
+                            .agents
+                            .iter()
+                            .find(|a| a.id == self.new_thread.agent_id)
+                            .is_some_and(|a| a.installed);
                         self.agents = agents;
                         self.projects = projects;
                         self.threads = threads;
+                        let prev_agent = self.new_thread.agent_id.clone();
                         self.ensure_new_thread_defaults();
+                        let now_selected_installed = self
+                            .agents
+                            .iter()
+                            .find(|a| a.id == self.new_thread.agent_id)
+                            .is_some_and(|a| a.installed);
+                        if self.creating_new_thread
+                            && (self.new_thread.agent_id != prev_agent
+                                || (!prev_selected_installed && now_selected_installed))
+                        {
+                            self.request_new_thread_options(false);
+                        }
                     }
                 }
                 BridgeEvent::TimelineUpdated {
@@ -661,8 +693,53 @@ impl VerreRemoteApp {
                 BridgeEvent::RemoteStatusLoaded { result } => {
                     self.settings_state.remote_status = Some(result);
                 }
-                BridgeEvent::HostDirLoaded { result } => {
-                    self.settings_state.host_dir = Some(result);
+                BridgeEvent::HostDirLoaded { request_id, result } => {
+                    self.folder_browser.apply_listing(request_id, result);
+                }
+                BridgeEvent::ProjectAdded { host_id, result } => {
+                    if active_id.as_deref() != Some(host_id.as_str()) {
+                        continue;
+                    }
+                    self.folder_browser.adding = false;
+                    match result {
+                        Ok(project) => {
+                            self.folder_browser.error = None;
+                            self.pending_close_folder_browser = true;
+                            let norm = normalize_path(&project.path);
+                            if let Some(slot) = self
+                                .projects
+                                .iter_mut()
+                                .find(|p| normalize_path(&p.path) == norm)
+                            {
+                                *slot = project.clone();
+                            } else {
+                                self.projects.push(project.clone());
+                            }
+                            self.collapsed_projects.remove(&norm);
+                            self.pending_toasts.push((
+                                false,
+                                t!("project-added-toast", name = project.name.as_str()).to_string(),
+                            ));
+                            match self.folder_browser.target {
+                                FolderBrowserTarget::Sidebar => {
+                                    self.start_new_thread_flow(Some(project.path));
+                                }
+                                FolderBrowserTarget::NewThread => {
+                                    self.new_thread.cwd = project.path;
+                                    self.new_thread.options_loaded_for = None;
+                                    self.request_new_thread_options(false);
+                                }
+                                FolderBrowserTarget::Settings => {}
+                            }
+                        }
+                        Err(err) => {
+                            self.folder_browser.error = Some(err.clone());
+                            self.pending_toasts.push((
+                                true,
+                                t!("project-add-failed", error = err.as_str()).to_string(),
+                            ));
+                        }
+                    }
                 }
                 BridgeEvent::PairFinished { result } => {
                     self.pair_form.busy = false;
@@ -724,20 +801,31 @@ impl VerreRemoteApp {
     }
 
     fn ensure_new_thread_defaults(&mut self) {
-        if self.new_thread.agent_id.is_empty() {
+        let current_usable = !self.new_thread.agent_id.is_empty()
+            && self
+                .agents
+                .iter()
+                .any(|a| a.id == self.new_thread.agent_id && a.installed && a.error.is_none());
+        if !current_usable {
             if let Some(agent) = self
                 .agents
                 .iter()
-                .find(|a| a.installed)
+                .find(|a| a.installed && a.error.is_none())
+                .or_else(|| self.agents.iter().find(|a| a.installed))
                 .or_else(|| self.agents.first())
             {
                 self.new_thread.agent_id = agent.id.clone();
             }
         }
-        if self.new_thread.cwd.is_empty() {
-            if let Some(proj) = self.projects.iter().find(|p| !p.hidden && p.exists) {
-                self.new_thread.cwd = proj.path.clone();
-            }
+    }
+
+    fn open_folder_browser(&mut self, target: FolderBrowserTarget) {
+        let req_id = self.folder_browser.begin_open(target);
+        self.pending_open_folder_browser = true;
+        if self.app_info.as_ref().is_some_and(|i| i.manage_host) {
+            self.bridge.list_host_dir(req_id, None);
+        } else {
+            self.folder_browser.loading = false;
         }
     }
 
@@ -1594,6 +1682,7 @@ impl VerreRemoteApp {
                                 usage: Some(&timeline.usage),
                                 rate_limits,
                                 has_cwd: timeline.thread.cwd.is_some(),
+                                new_thread: None,
                             },
                         );
                         if let Some(act) = comp_action {
@@ -1648,104 +1737,138 @@ impl VerreRemoteApp {
             .filter(|a| a.installed)
             .cloned()
             .collect();
-        let all_agents: Vec<AgentInfo> = if installed_agents.is_empty() {
+        let picker_agents: Vec<AgentInfo> = if installed_agents.is_empty() {
             self.agents.clone()
         } else {
             installed_agents
         };
+        let quick_dirs = self.quick_chat_dirs().to_vec();
         let visible_projects: Vec<Project> = self
             .projects
             .iter()
-            .filter(|p| !p.hidden)
+            .filter(|p| !p.hidden && !is_quick_chat(Some(&p.path), &quick_dirs))
             .cloned()
             .collect();
+        let home_dir = self.app_info.as_ref().map(|i| i.home_dir.clone());
+        let can_manage_host = self.app_info.as_ref().is_some_and(|i| i.manage_host);
 
-        ui.scroll().fill().p(24).children(|ui| {
-            ui.column().w_fill().items_center().children(|ui| {
-                ui.column().w_fill().max_w(760).gap(16).children(|ui| {
-                    ui.heading(t!("new-thread-heading"));
-                    ui.text(t!("new-thread-desc")).text_sm().muted().w_fill();
-
-                    ui.row().w_fill().gap(12).children(|ui| {
-                        // Agent selector
-                        ui.column().w_fill().gap(6).children(|ui| {
-                            ui.text(t!("new-thread-agent")).text_sm().font_medium();
-                            let agent_opts: Vec<(String, String)> = all_agents
-                                .iter()
-                                .map(|a| {
-                                    let label = match &a.version {
-                                        Some(v) => format!("{} ({v})", a.name),
-                                        None => a.name.clone(),
-                                    };
-                                    (a.id.clone(), label)
-                                })
-                                .collect();
-                            if !agent_opts.is_empty()
-                                && ui
-                                    .select(&mut self.new_thread.agent_id, &agent_opts)
-                                    .w_fill()
-                                    .changed()
-                            {
-                                self.new_thread.selected_options.clear();
-                                self.new_thread.options.clear();
-                                self.new_thread.commands.clear();
-                                self.request_new_thread_options(false);
-                            }
-                        });
-
-                        // Workspace selector
-                        ui.column().w_fill().gap(6).children(|ui| {
-                            ui.text(t!("new-thread-workspace")).text_sm().font_medium();
-                            let mut proj_opts: Vec<(String, String)> = visible_projects
-                                .iter()
-                                .map(|p| (p.path.clone(), format!("{} — {}", p.name, p.path)))
-                                .collect();
-                            if proj_opts.is_empty() {
-                                proj_opts.push((
-                                    String::new(),
-                                    t!("new-thread-no-projects").to_string(),
-                                ));
-                            }
-                            if ui
-                                .select(&mut self.new_thread.cwd, &proj_opts)
-                                .w_fill()
-                                .changed()
-                            {
-                                self.request_new_thread_options(false);
-                            }
-                        });
-                    });
-                });
-            });
+        let effective_cwd =
+            (!self.new_thread.cwd.trim().is_empty()).then(|| self.new_thread.cwd.clone());
+        let selected_project = effective_cwd.as_deref().and_then(|cwd| {
+            let norm = normalize_path(cwd);
+            self.projects
+                .iter()
+                .find(|p| normalize_path(&p.path) == norm)
+                .cloned()
         });
+        let selected_name = effective_cwd.as_deref().map(|cwd| {
+            selected_project
+                .as_ref()
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| {
+                    let base = short_path(cwd);
+                    if base.is_empty() {
+                        tilde_path(cwd, home_dir.as_deref())
+                    } else {
+                        base.to_owned()
+                    }
+                })
+        });
+        let duplicate_project_name = selected_name.as_deref().is_some_and(|name| {
+            let lower = name.to_lowercase();
+            visible_projects
+                .iter()
+                .filter(|p| p.name.to_lowercase() == lower)
+                .count()
+                > 1
+        });
+        let missing_folder = selected_project.as_ref().is_some_and(|p| !p.exists);
 
-        let agent = self
+        let agent_snapshot = self
             .agents
             .iter()
-            .find(|a| a.id == self.new_thread.agent_id);
-        let rate_limits: &[RateLimit] = agent.map(|a| a.rate_limits.as_slice()).unwrap_or(&[]);
+            .find(|a| a.id == self.new_thread.agent_id)
+            .cloned();
+        let rate_limits: Vec<RateLimit> = agent_snapshot
+            .as_ref()
+            .map(|a| a.rate_limits.clone())
+            .unwrap_or_default();
         let connected = matches!(self.connection, ConnectionState::Connected { .. });
-        let can_start =
-            connected && !self.new_thread.agent_id.is_empty() && !self.new_thread.cwd.is_empty();
+        let can_start = connected && !self.new_thread.agent_id.is_empty() && !missing_folder;
 
-        let comp_action = show_composer(
-            ui,
-            ComposerView {
-                state: &mut self.composer,
-                agent,
-                status: None,
-                resumable: true,
-                connected: can_start,
-                options: &self.new_thread.options,
-                selected_overrides: Some(&self.new_thread.selected_options),
-                needs_session_for_options: self.new_thread.needs_session,
-                commands: &self.new_thread.commands,
-                queue: &[],
-                usage: None,
-                rate_limits,
-                has_cwd: !self.new_thread.cwd.is_empty(),
-            },
-        );
+        let mut comp_action = None;
+        let theme = ui.theme();
+
+        // Vertically centered NewThread layout matching Verre's NewThread.tsx:
+        // [Centered Project Monogram + Name / "New thread"] -> [Composer with AgentPicker & ProjectPicker]
+        ui.column()
+            .fill()
+            .justify_center()
+            .items_center()
+            .pb(24)
+            .children(|ui| {
+                ui.column()
+                    .w_fill()
+                    .max_w(760)
+                    .px(24)
+                    .pb(18)
+                    .gap(4)
+                    .items_center()
+                    .children(|ui| {
+                        if let (Some(cwd), Some(name)) =
+                            (effective_cwd.as_deref(), selected_name.as_deref())
+                        {
+                            ui.row().gap(10).items_center().children(|ui| {
+                                if missing_folder {
+                                    ui.icon(IconName::Folder)
+                                        .size(26)
+                                        .text_color(theme.muted_foreground.alpha(0.7));
+                                } else {
+                                    draw_project_monogram(ui, name, 28.0);
+                                }
+                                ui.heading(name);
+                            });
+                            if duplicate_project_name || missing_folder {
+                                ui.text(tilde_path(cwd, home_dir.as_deref()))
+                                    .mono()
+                                    .text_sm()
+                                    .muted()
+                                    .truncate();
+                            }
+                        } else {
+                            ui.heading(t!("new-thread-title"));
+                        }
+                    });
+
+                comp_action = show_composer(
+                    ui,
+                    ComposerView {
+                        state: &mut self.composer,
+                        agent: agent_snapshot.as_ref(),
+                        status: None,
+                        resumable: true,
+                        connected: can_start,
+                        options: &self.new_thread.options,
+                        selected_overrides: Some(&self.new_thread.selected_options),
+                        needs_session_for_options: self.new_thread.needs_session,
+                        commands: &self.new_thread.commands,
+                        queue: &[],
+                        usage: None,
+                        rate_limits: &rate_limits,
+                        has_cwd: effective_cwd.is_some(),
+                        new_thread: Some(NewThreadComposerControls {
+                            agents: &picker_agents,
+                            selected_agent_id: &self.new_thread.agent_id,
+                            projects: &visible_projects,
+                            selected_cwd: effective_cwd.as_deref(),
+                            home_dir: home_dir.as_deref(),
+                            can_manage_host,
+                            project_search: &mut self.new_thread.project_search,
+                        }),
+                    },
+                );
+            });
+
         if let Some(act) = comp_action {
             match act {
                 ComposerAction::Send => {
@@ -1800,6 +1923,26 @@ impl VerreRemoteApp {
                     if !self.new_thread.cwd.is_empty() {
                         self.bridge.find_files(self.new_thread.cwd.clone(), query);
                     }
+                }
+                ComposerAction::SelectAgent(agent_id) => {
+                    if self.new_thread.agent_id != agent_id {
+                        self.new_thread.agent_id = agent_id;
+                        self.new_thread.selected_options.clear();
+                        self.new_thread.options.clear();
+                        self.new_thread.commands.clear();
+                        self.request_new_thread_options(false);
+                    }
+                }
+                ComposerAction::RefreshAgents => {
+                    self.bridge.refresh_agents();
+                }
+                ComposerAction::SelectProject(path) => {
+                    self.new_thread.cwd = path.unwrap_or_default();
+                    self.new_thread.options_loaded_for = None;
+                    self.request_new_thread_options(false);
+                }
+                ComposerAction::AddFolder => {
+                    self.open_folder_browser(FolderBrowserTarget::NewThread);
                 }
                 ComposerAction::Interrupt | ComposerAction::CancelQueued(_) => {}
             }
@@ -1882,7 +2025,11 @@ impl VerreRemoteApp {
                     self.bridge.find_files(cwd, query);
                 }
             }
-            ComposerAction::PrepareNewOptions => {}
+            ComposerAction::PrepareNewOptions
+            | ComposerAction::SelectAgent(_)
+            | ComposerAction::RefreshAgents
+            | ComposerAction::SelectProject(_)
+            | ComposerAction::AddFolder => {}
         }
     }
 
@@ -1890,9 +2037,8 @@ impl VerreRemoteApp {
         self.creating_new_thread = true;
         self.active_thread_id = None;
         self.composer.recovery = None;
-        if let Some(path) = project_path {
-            self.new_thread.cwd = path;
-        }
+        self.new_thread.cwd = project_path.unwrap_or_default();
+        self.new_thread.project_search.clear();
         self.ensure_new_thread_defaults();
         self.request_new_thread_options(false);
     }
@@ -2530,6 +2676,12 @@ impl App for VerreRemoteApp {
         if std::mem::take(&mut self.pending_close_hosts_dialog) {
             ui.close_dialog(HOSTS_DIALOG_KEY);
         }
+        if std::mem::take(&mut self.pending_open_folder_browser) {
+            ui.open_dialog(FOLDER_BROWSER_DIALOG_KEY);
+        }
+        if std::mem::take(&mut self.pending_close_folder_browser) {
+            ui.close_dialog(FOLDER_BROWSER_DIALOG_KEY);
+        }
         if std::mem::take(&mut self.pending_open_edit_dialog) {
             ui.open_dialog(EDIT_MESSAGE_DIALOG_KEY);
         }
@@ -2692,6 +2844,9 @@ impl App for VerreRemoteApp {
                 SidebarAction::ArchiveProjectThreads(path) => {
                     self.bridge.archive_project_threads(path);
                 }
+                SidebarAction::AddProject => {
+                    self.open_folder_browser(FolderBrowserTarget::Sidebar);
+                }
             }
         }
 
@@ -2703,6 +2858,23 @@ impl App for VerreRemoteApp {
         self.show_edit_message_dialog(ui);
         self.show_rewind_files_dialog(ui);
         self.show_delete_thread_dialog(ui);
+        let can_manage_host = self.app_info.as_ref().is_some_and(|i| i.manage_host);
+        if let Some(act) = show_folder_browser(ui, &mut self.folder_browser, can_manage_host) {
+            match act {
+                FolderBrowserAction::Navigate(path) => {
+                    let req_id = self.folder_browser.begin_navigate(path.as_deref());
+                    self.bridge.list_host_dir(req_id, path);
+                }
+                FolderBrowserAction::Choose(path) => {
+                    self.folder_browser.adding = true;
+                    self.folder_browser.error = None;
+                    self.bridge.add_project(path);
+                }
+                FolderBrowserAction::Cancel => {
+                    ui.close_dialog(FOLDER_BROWSER_DIALOG_KEY);
+                }
+            }
+        }
         let hosts_snapshot = self.config_store.config.hosts.clone();
         let active_id_snapshot = self.config_store.config.active_host_id.clone();
         if let Some(act) = show_hosts_dialog(
@@ -2782,10 +2954,11 @@ impl App for VerreRemoteApp {
                         ui.close_dialog(SETTINGS_DIALOG_KEY);
                     }
                 }
-                SettingsAction::BrowseHostDir(path) => {
-                    self.bridge.list_host_dir(path);
+                SettingsAction::OpenFolderBrowser => {
+                    self.open_folder_browser(FolderBrowserTarget::Settings);
                 }
                 SettingsAction::AddProject(path) => {
+                    self.folder_browser.target = FolderBrowserTarget::Settings;
                     self.bridge.add_project(path);
                 }
                 SettingsAction::RemoveProject(path) => {

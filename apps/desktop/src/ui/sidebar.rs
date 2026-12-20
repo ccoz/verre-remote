@@ -28,6 +28,7 @@ pub enum SidebarAction {
     DeleteThread(Box<ThreadSummary>),
     TogglePinProject(String, bool),
     ArchiveProjectThreads(String),
+    AddProject,
 }
 
 pub struct SidebarView<'a> {
@@ -335,15 +336,16 @@ pub fn show_sidebar(ui: &mut Ui<'_>, view: SidebarView<'_>) -> Option<SidebarAct
                         action = Some(SidebarAction::ToggleShowArchived);
                     }
                     if ui
-                        .button(t!("settings-host-projects"))
+                        .button(t!("sidebar-add-project"))
                         .icon(IconName::FolderPlus)
                         .icon_only()
-                        .tooltip(t!("settings-host-projects"))
+                        .tooltip(t!("sidebar-add-project"))
                         .small()
                         .ghost()
+                        .disabled(!connected)
                         .clicked()
                     {
-                        action = Some(SidebarAction::OpenSettingsDialog);
+                        action = Some(SidebarAction::AddProject);
                     }
                 });
 

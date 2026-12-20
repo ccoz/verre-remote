@@ -331,5 +331,27 @@ thread-deleted = Conversation deleted
 sidebar-pin-project = Pin project
 sidebar-unpin-project = Unpin project
 sidebar-archive-all-project = Archive all conversations
+sidebar-add-project = Add project
 action-retry = Retry
 action-loading = Loading…
+
+# Verre v0.7.7–v0.7.9 sync & New Project / Folder Browser
+item-subagent = Subagent
+item-raw-tool = Raw ({ $name })
+new-thread-title = New thread
+composer-quick-chat = Quick chat
+composer-project-search = Project…
+composer-no-projects = No matching projects
+composer-add-folder = Add folder…
+composer-no-agents = No agents found
+composer-needs-sign-in = Sign in required
+composer-refresh-agents = Refresh agents
+remote-add-folder-local = Adding host folders requires a Host Management pairing code
+folder-title = Select folder
+folder-choose = Select folder
+folder-up = Up
+folder-drives = Host path or drives
+folder-empty = Empty folder
+folder-path = Path
+project-added-toast = Added project { $name }
+project-add-failed = Could not add project: { $error }

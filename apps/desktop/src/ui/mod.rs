@@ -1,10 +1,12 @@
 pub mod agent_icons;
 pub mod composer;
 pub mod drawer;
+pub mod folder_browser;
 pub mod history_edit;
 pub mod hosts_dialog;
 pub mod settings_dialog;
 pub mod sidebar;
+pub mod subagent;
 pub mod timeline;
 
 use cpui::{Color, LineCap, LineJoin, Path, Rect, StrokeStyle, Ui};
@@ -97,6 +99,114 @@ pub fn is_quick_chat(cwd: Option<&str>, quick_chat_dirs: &[String]) -> bool {
 
 pub fn normalize_path(p: &str) -> String {
     p.replace('\\', "/").trim_end_matches('/').to_lowercase()
+}
+
+/// Replaces a leading `home` directory prefix with `~` (matching Verre's `tildePath`).
+pub fn tilde_path(path: &str, home: Option<&str>) -> String {
+    let Some(home) = home
+        .map(|h| h.trim_end_matches(['/', '\\']))
+        .filter(|h| !h.is_empty())
+    else {
+        return path.to_owned();
+    };
+    if path == home {
+        return "~".to_owned();
+    }
+    if let Some(rest) = path.strip_prefix(home) {
+        if rest.starts_with('/') || rest.starts_with('\\') {
+            return format!("~{rest}");
+        }
+    }
+    path.to_owned()
+}
+
+/// Returns the deterministic single-character monogram glyph for a project name
+/// (matching Verre's `projectMonogram`).
+pub fn project_monogram_char(name: &str) -> String {
+    name.trim()
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "P".to_owned())
+}
+
+const PROJECT_MONOGRAM_LIGHT: [u32; 16] = [
+    0xdc2626, // red-600
+    0xea580c, // orange-600
+    0xb45309, // amber-700
+    0x4d7c0f, // lime-700
+    0x15803d, // green-700
+    0x047857, // emerald-700
+    0x0f766e, // teal-700
+    0x0e7490, // cyan-700
+    0x0369a1, // sky-700
+    0x2563eb, // blue-600
+    0x4f46e5, // indigo-600
+    0x7c3aed, // violet-600
+    0x9333ea, // purple-600
+    0xc026d3, // fuchsia-600
+    0xdb2777, // pink-600
+    0xe11d48, // rose-600
+];
+
+const PROJECT_MONOGRAM_DARK: [u32; 16] = [
+    0xf87171, // red-400
+    0xfb923c, // orange-400
+    0xfbbf24, // amber-400
+    0xa3e635, // lime-400
+    0x4ade80, // green-400
+    0x34d399, // emerald-400
+    0x2dd4bf, // teal-400
+    0x22d3ee, // cyan-400
+    0x38bdf8, // sky-400
+    0x60a5fa, // blue-400
+    0x818cf8, // indigo-400
+    0xa78bfa, // violet-400
+    0xc084fc, // purple-400
+    0xe879f9, // fuchsia-400
+    0xf472b6, // pink-400
+    0xfb7185, // rose-400
+];
+
+pub fn project_monogram_color(name: &str, dark: bool) -> Color {
+    let trimmed = name.trim().to_lowercase();
+    let seed = if trimmed.is_empty() {
+        "project"
+    } else {
+        trimmed.as_str()
+    };
+    let mut index = 0usize;
+    for ch in seed.chars() {
+        index = (index.wrapping_mul(31).wrapping_add(ch as usize)) % PROJECT_MONOGRAM_LIGHT.len();
+    }
+    let hex = if dark {
+        PROJECT_MONOGRAM_DARK[index]
+    } else {
+        PROJECT_MONOGRAM_LIGHT[index]
+    };
+    Color::hex(hex)
+}
+
+/// Renders Verre's colored initial-square `ProjectMonogram` badge.
+pub fn draw_project_monogram(ui: &mut Ui<'_>, name: &str, size: f32) {
+    let dark = ui.theme().is_dark();
+    let color = project_monogram_color(name, dark);
+    let glyph = project_monogram_char(name);
+    let radius = (size * 0.28).clamp(3.5, 8.0);
+    ui.row()
+        .w(size)
+        .h(size)
+        .rounded(radius)
+        .bg(color.alpha(0.15))
+        .items_center()
+        .justify_center()
+        .children(|ui| {
+            let mut txt = ui.text(&glyph).font_semibold().text_color(color);
+            if size <= 18.0 {
+                txt = txt.text_sm();
+            }
+            let _ = txt;
+        });
 }
 
 /// Renders Verre's minimalist glass-lens emblem in the sidebar header.

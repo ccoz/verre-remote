@@ -7,12 +7,15 @@ use cpui::{
     Shortcut, Side, Sizing, StrokeStyle, Ui,
 };
 use verre_proto::{
-    AgentInfo, ConfigCategory, ConfigChoice, ConfigOption, ContentBlock, MentionTarget,
-    QueuedMessage, RateLimit, SlashCommand, ThreadStatus, ThreadUsage,
+    AgentInfo, AuthState, ConfigCategory, ConfigChoice, ConfigOption, ContentBlock, MentionTarget,
+    Project, QueuedMessage, RateLimit, SlashCommand, ThreadStatus, ThreadUsage,
 };
 
 use crate::theme::{semantics, SemanticColors};
-use crate::ui::draw_brain_icon;
+use crate::ui::{
+    draw_agent_badge, draw_brain_icon, draw_project_monogram, normalize_path, short_path,
+    tilde_path,
+};
 
 const COMPOSER_FILE_DIALOG_KEY: &str = "composer-attach-files";
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -142,6 +145,22 @@ pub enum ComposerAction {
     SetOption { option_id: String, value: String },
     PrepareNewOptions,
     QueryFiles(String),
+    SelectAgent(String),
+    RefreshAgents,
+    SelectProject(Option<String>),
+    AddFolder,
+}
+
+/// Optional New Thread pickers embedded into the Composer matching Verre's `NewThread.tsx`:
+/// leading `AgentPicker` inside the bottom toolbar + `ProjectPicker` below the composer card.
+pub struct NewThreadComposerControls<'a> {
+    pub agents: &'a [AgentInfo],
+    pub selected_agent_id: &'a str,
+    pub projects: &'a [Project],
+    pub selected_cwd: Option<&'a str>,
+    pub home_dir: Option<&'a str>,
+    pub can_manage_host: bool,
+    pub project_search: &'a mut String,
 }
 
 pub struct ComposerView<'a> {
@@ -158,6 +177,7 @@ pub struct ComposerView<'a> {
     pub usage: Option<&'a ThreadUsage>,
     pub rate_limits: &'a [RateLimit],
     pub has_cwd: bool,
+    pub new_thread: Option<NewThreadComposerControls<'a>>,
 }
 
 const DANGER_TERMS: &[&str] = &[
@@ -1011,6 +1031,11 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
                                     }
                                 }
 
+                                // Leading AgentPicker on New Thread (matches Verre's NewThread.tsx)
+                                if let Some(ctrl) = view.new_thread.as_ref() {
+                                    render_agent_picker(ui, ctrl, view.agent, &mut action);
+                                }
+
                                 // Borderless inline option pickers matching native Verre OptionPicker
                                 let (primary_opts, extra_opts) =
                                     partition_options(view.options, view.selected_overrides);
@@ -1190,10 +1215,12 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
                             });
                     });
 
-                // Bottom-right context % meter + rate-limit footer strip (exact Verre layout:
-                // `[◯ 上下文 18%]  Gemini 7d ━━━─ 54%  Gemini 5h ━━━━ 92%`)
+                // Bottom footer strip: left ProjectPicker (on New Thread) + right context % meter & rate-limits
                 let context_stats = context_meter_stats(view.usage);
-                if context_stats.is_some() || !view.rate_limits.is_empty() {
+                if view.new_thread.is_some()
+                    || context_stats.is_some()
+                    || !view.rate_limits.is_empty()
+                {
                     let all_labels: Vec<&str> =
                         view.rate_limits.iter().map(|r| r.label.as_str()).collect();
                     let shown = headline_limits(view.rate_limits);
@@ -1204,6 +1231,9 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
                         .gap(12)
                         .items_center()
                         .children(|ui| {
+                            if let Some(ctrl) = view.new_thread {
+                                render_project_picker(ui, ctrl, &mut action);
+                            }
                             ui.spacer();
                             if let Some((used_tokens, window_tokens, percent)) = context_stats {
                                 let ratio =
@@ -1680,4 +1710,337 @@ pub fn slash_command_query(draft: &str) -> Option<&str> {
         return None;
     }
     Some(rest)
+}
+
+fn render_agent_picker(
+    ui: &mut Ui<'_>,
+    ctrl: &NewThreadComposerControls<'_>,
+    current: Option<&AgentInfo>,
+    action: &mut Option<ComposerAction>,
+) {
+    let theme = ui.theme();
+    let label = current
+        .map(|a| a.name.clone())
+        .unwrap_or_else(|| t!("new-thread-agent").to_string());
+
+    let (_, trigger_resp) = ui
+        .row()
+        .h(28)
+        .px(8)
+        .gap(6)
+        .rounded(8)
+        .items_center()
+        .hover(|s| s.bg(theme.muted))
+        .children_with_response(|ui| {
+            if let Some(a) = current {
+                draw_agent_badge(ui, &a.id, 15.0);
+            }
+            ui.text(&label)
+                .text_sm()
+                .font_medium()
+                .text_color(theme.foreground.alpha(0.88))
+                .truncate();
+            ui.icon(IconName::ChevronDown)
+                .size(12)
+                .text_color(theme.muted_foreground.alpha(0.75));
+        });
+
+    ui.dropdown_menu(&trigger_resp)
+        .side(Side::Top)
+        .children(|ui| {
+            if ctrl.agents.is_empty() {
+                ui.menu_item(t!("composer-no-agents")).disabled(true);
+            } else {
+                for agent in ctrl.agents {
+                    let unavailable = !agent.installed || agent.error.is_some();
+                    let selected = agent.id == ctrl.selected_agent_id;
+                    let item_label = match agent.version.as_deref().filter(|v| !v.is_empty()) {
+                        Some(v) => format!("{} ({v})", agent.name),
+                        None => agent.name.clone(),
+                    };
+                    let mut item = ui
+                        .menu_item(&item_label)
+                        .checked(selected)
+                        .disabled(unavailable);
+                    if unavailable {
+                        if let Some(err) = agent.error.as_deref() {
+                            item = item.description(err);
+                        }
+                    } else if agent.auth.state == AuthState::Required {
+                        item = item.description(t!("composer-needs-sign-in"));
+                    } else if let Some(account) = agent.auth.account.as_deref() {
+                        item = item.description(account);
+                    }
+                    if item.clicked() {
+                        *action = Some(ComposerAction::SelectAgent(agent.id.clone()));
+                    }
+                }
+            }
+            ui.menu_separator();
+            if ui
+                .menu_item(t!("composer-refresh-agents"))
+                .icon(IconName::Refresh)
+                .clicked()
+            {
+                *action = Some(ComposerAction::RefreshAgents);
+            }
+        });
+}
+
+fn render_project_picker(
+    ui: &mut Ui<'_>,
+    ctrl: NewThreadComposerControls<'_>,
+    action: &mut Option<ComposerAction>,
+) {
+    let theme = ui.theme();
+    let selected_norm = ctrl.selected_cwd.map(normalize_path);
+    let current_project = selected_norm.as_deref().and_then(|norm| {
+        ctrl.projects
+            .iter()
+            .find(|p| normalize_path(&p.path) == norm)
+    });
+    let current_name = match (ctrl.selected_cwd, current_project) {
+        (Some(_), Some(p)) => p.name.clone(),
+        (Some(cwd), None) => {
+            let base = short_path(cwd);
+            if base.is_empty() {
+                tilde_path(cwd, ctrl.home_dir)
+            } else {
+                base.to_owned()
+            }
+        }
+        (None, _) => t!("composer-quick-chat").to_string(),
+    };
+
+    let (_, trigger_resp) = ui
+        .row()
+        .h(28)
+        .max_w(420)
+        .px(8)
+        .gap(6)
+        .rounded(8)
+        .items_center()
+        .hover(|s| s.bg(theme.muted))
+        .children_with_response(|ui| {
+            if let Some(cwd) = ctrl.selected_cwd {
+                if current_project.is_some_and(|p| !p.exists) {
+                    ui.icon(IconName::Folder)
+                        .size(14)
+                        .text_color(theme.muted_foreground.alpha(0.7));
+                } else {
+                    draw_project_monogram(ui, &current_name, 16.0);
+                }
+                ui.text(&current_name)
+                    .text_sm()
+                    .font_medium()
+                    .text_color(theme.foreground.alpha(0.88))
+                    .truncate();
+                ui.text(tilde_path(cwd, ctrl.home_dir))
+                    .text_sm()
+                    .mono()
+                    .text_color(theme.muted_foreground.alpha(0.72))
+                    .truncate();
+            } else {
+                ui.icon(IconName::MessageSquare)
+                    .size(14)
+                    .text_color(theme.muted_foreground);
+                ui.text(&current_name).text_sm().muted().truncate();
+            }
+            ui.icon(IconName::ChevronDown)
+                .size(12)
+                .text_color(theme.muted_foreground.alpha(0.7));
+        });
+
+    ui.popover(&trigger_resp)
+        .side(Side::Top)
+        .w(360)
+        .children(|ui| {
+            ui.column().w_fill().gap(6).children(|ui| {
+                // Search box matching Verre's ProjectPicker Combobox.Input
+                ui.text_input(ctrl.project_search)
+                    .placeholder(t!("composer-project-search"))
+                    .icon(IconName::Search)
+                    .small()
+                    .clearable()
+                    .w_fill();
+
+                ui.separator();
+
+                let terms: Vec<String> = ctrl
+                    .project_search
+                    .trim()
+                    .to_lowercase()
+                    .split_whitespace()
+                    .map(ToOwned::to_owned)
+                    .collect();
+                let quick_hay =
+                    format!("{} quick scratch", t!("composer-quick-chat")).to_lowercase();
+                let show_quick =
+                    terms.is_empty() || terms.iter().all(|term| quick_hay.contains(term));
+
+                let mut matched_projects: Vec<&Project> = ctrl
+                    .projects
+                    .iter()
+                    .filter(|p| p.exists && !p.hidden)
+                    .filter(|p| {
+                        if terms.is_empty() {
+                            return true;
+                        }
+                        let hay = format!(
+                            "{} {} {}",
+                            p.name,
+                            p.path,
+                            tilde_path(&p.path, ctrl.home_dir)
+                        )
+                        .to_lowercase();
+                        terms.iter().all(|term| hay.contains(term))
+                    })
+                    .collect();
+                matched_projects.sort_by(|a, b| {
+                    b.pinned
+                        .cmp(&a.pinned)
+                        .then_with(|| {
+                            let a_act = if a.thread_count == 0 {
+                                a.last_activity_at
+                            } else {
+                                a.last_root_activity_at
+                            };
+                            let b_act = if b.thread_count == 0 {
+                                b.last_activity_at
+                            } else {
+                                b.last_root_activity_at
+                            };
+                            b_act.unwrap_or(0).cmp(&a_act.unwrap_or(0))
+                        })
+                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                });
+
+                ui.scroll().w_fill().max_h(260).children(|ui| {
+                    ui.column().w_fill().gap(2).children(|ui| {
+                        if !show_quick && matched_projects.is_empty() {
+                            ui.row().w_fill().py(14).justify_center().children(|ui| {
+                                ui.text(t!("composer-no-projects")).text_sm().muted();
+                            });
+                        } else {
+                            if show_quick {
+                                let is_quick_selected = ctrl.selected_cwd.is_none();
+                                let (_, q_resp) = ui
+                                    .row()
+                                    .w_fill()
+                                    .px(8)
+                                    .py(6)
+                                    .gap(8)
+                                    .items_center()
+                                    .rounded(6)
+                                    .hover(|s| s.bg(theme.muted))
+                                    .children_with_response(|ui| {
+                                        ui.icon(IconName::MessageSquare)
+                                            .size(15)
+                                            .text_color(theme.muted_foreground);
+                                        ui.text(t!("composer-quick-chat"))
+                                            .text_sm()
+                                            .truncate()
+                                            .w_fill();
+                                        if is_quick_selected {
+                                            ui.icon(IconName::Check)
+                                                .size(14)
+                                                .text_color(theme.foreground);
+                                        }
+                                    });
+                                if q_resp.clicked() {
+                                    ctrl.project_search.clear();
+                                    *action = Some(ComposerAction::SelectProject(None));
+                                    ui.close_popover();
+                                }
+                            }
+
+                            if show_quick && !matched_projects.is_empty() {
+                                ui.separator();
+                            }
+
+                            for proj in matched_projects {
+                                let is_selected = selected_norm.as_deref()
+                                    == Some(normalize_path(&proj.path).as_str());
+                                ui.key(("pick-proj", &proj.path), |ui| {
+                                    let (_, p_resp) = ui
+                                        .row()
+                                        .w_fill()
+                                        .px(8)
+                                        .py(6)
+                                        .gap(8)
+                                        .items_center()
+                                        .rounded(6)
+                                        .hover(|s| s.bg(theme.muted))
+                                        .children_with_response(|ui| {
+                                            draw_project_monogram(ui, &proj.name, 18.0);
+                                            ui.column().w_fill().min_w(0).gap(1).children(|ui| {
+                                                ui.text(&proj.name)
+                                                    .text_sm()
+                                                    .font_medium()
+                                                    .truncate()
+                                                    .w_fill();
+                                                ui.text(tilde_path(&proj.path, ctrl.home_dir))
+                                                    .text_sm()
+                                                    .mono()
+                                                    .muted()
+                                                    .truncate()
+                                                    .w_fill();
+                                            });
+                                            if proj.pinned {
+                                                ui.icon(IconName::Pin)
+                                                    .size(12)
+                                                    .text_color(theme.muted_foreground.alpha(0.65));
+                                            }
+                                            if is_selected {
+                                                ui.icon(IconName::Check)
+                                                    .size(14)
+                                                    .text_color(theme.foreground);
+                                            }
+                                        });
+                                    if p_resp.clicked() {
+                                        ctrl.project_search.clear();
+                                        *action = Some(ComposerAction::SelectProject(Some(
+                                            proj.path.clone(),
+                                        )));
+                                        ui.close_popover();
+                                    }
+                                });
+                            }
+                        }
+                    });
+                });
+
+                // Pinned bottom "Add folder…" button matching Verre's ProjectPicker
+                ui.separator();
+                if ctrl.can_manage_host {
+                    if ui
+                        .button(t!("composer-add-folder"))
+                        .icon(IconName::FolderPlus)
+                        .small()
+                        .ghost()
+                        .w_fill()
+                        .clicked()
+                    {
+                        ctrl.project_search.clear();
+                        *action = Some(ComposerAction::AddFolder);
+                        ui.close_popover();
+                    }
+                } else {
+                    ui.column().w_fill().px(8).py(4).gap(2).children(|ui| {
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.icon(IconName::FolderPlus)
+                                .size(15)
+                                .text_color(theme.muted_foreground.alpha(0.6));
+                            ui.text(t!("composer-add-folder"))
+                                .text_sm()
+                                .text_color(theme.muted_foreground.alpha(0.7));
+                        });
+                        ui.text(t!("remote-add-folder-local"))
+                            .text_sm()
+                            .muted()
+                            .w_fill();
+                    });
+                }
+            });
+        });
 }

@@ -1,6 +1,6 @@
 use cpui::{t, IconName, Ui};
 use verre_proto::{
-    rpc::{AppInfo, FsListResult, RemoteStatus},
+    rpc::{AppInfo, RemoteStatus},
     Project,
 };
 
@@ -14,7 +14,6 @@ pub const SETTINGS_DIALOG_KEY: &str = "settings-dialog";
 #[derive(Default)]
 pub struct SettingsState {
     pub remote_status: Option<Result<RemoteStatus, String>>,
-    pub host_dir: Option<Result<FsListResult, String>>,
     pub custom_project_path: String,
 }
 
@@ -25,7 +24,7 @@ pub enum SettingsAction {
     CloseToTrayToggled,
     RefreshRemoteStatus,
     RevokeSelf(String),
-    BrowseHostDir(Option<String>),
+    OpenFolderBrowser,
     AddProject(String),
     RemoveProject(String),
 }
@@ -51,8 +50,14 @@ pub fn show_settings_dialog(
                             ui.text(t!("settings-appearance")).font_semibold();
                             let mut app_pref = config.appearance;
                             let opts = [
-                                (AppearancePref::System, t!("settings-theme-system").to_string()),
-                                (AppearancePref::Light, t!("settings-theme-light").to_string()),
+                                (
+                                    AppearancePref::System,
+                                    t!("settings-theme-system").to_string(),
+                                ),
+                                (
+                                    AppearancePref::Light,
+                                    t!("settings-theme-light").to_string(),
+                                ),
                                 (AppearancePref::Dark, t!("settings-theme-dark").to_string()),
                             ];
                             if ui.select(&mut app_pref, &opts).small().w_fill().changed() {
@@ -85,7 +90,8 @@ pub fn show_settings_dialog(
 
                     // Desktop behavior section
                     ui.column().w_fill().gap(8).children(|ui| {
-                        ui.text(t!("settings-notifications-section")).font_semibold();
+                        ui.text(t!("settings-notifications-section"))
+                            .font_semibold();
                         let mut notif = config.notifications_enabled;
                         if ui
                             .switch(&mut notif, t!("settings-notifications-toggle"))
@@ -196,89 +202,9 @@ pub fn show_settings_dialog(
                                         .outline()
                                         .clicked()
                                     {
-                                        action = Some(SettingsAction::BrowseHostDir(None));
+                                        action = Some(SettingsAction::OpenFolderBrowser);
                                     }
                                 });
-
-                                if let Some(dir_res) = &state.host_dir {
-                                    match dir_res {
-                                        Err(e) => {
-                                            ui.alert(e).danger();
-                                        }
-                                        Ok(listing) => {
-                                            ui.column()
-                                                .w_fill()
-                                                .p(8)
-                                                .gap(4)
-                                                .bg_surface()
-                                                .bordered()
-                                                .rounded_md()
-                                                .children(|ui| {
-                                                    ui.row()
-                                                        .w_fill()
-                                                        .gap(6)
-                                                        .items_center()
-                                                        .children(|ui| {
-                                                            ui.text(&listing.path)
-                                                                .mono()
-                                                                .text_sm()
-                                                                .truncate()
-                                                                .w_fill();
-                                                            if let Some(parent) = &listing.parent {
-                                                                if ui
-                                                                    .button(t!("action-up"))
-                                                                    .small()
-                                                                    .ghost()
-                                                                    .clicked()
-                                                                {
-                                                                    action = Some(
-                                                                        SettingsAction::BrowseHostDir(
-                                                                            Some(parent.clone()),
-                                                                        ),
-                                                                    );
-                                                                }
-                                                            }
-                                                            if ui
-                                                                .button(t!(
-                                                                    "settings-add-this-folder"
-                                                                ))
-                                                                .small()
-                                                                .primary()
-                                                                .clicked()
-                                                            {
-                                                                action =
-                                                                    Some(SettingsAction::AddProject(
-                                                                        listing.path.clone(),
-                                                                    ));
-                                                            }
-                                                        });
-                                                    for entry in listing
-                                                        .entries
-                                                        .iter()
-                                                        .filter(|e| e.is_dir)
-                                                        .take(12)
-                                                    {
-                                                        ui.key(&entry.path, |ui| {
-                                                            if ui
-                                                                .button(&entry.name)
-                                                                .icon(IconName::Folder)
-                                                                .small()
-                                                                .ghost()
-                                                                .w_fill()
-                                                                .clicked()
-                                                            {
-                                                                action = Some(
-                                                                    SettingsAction::BrowseHostDir(
-                                                                        Some(entry.path.clone()),
-                                                                    ),
-                                                                );
-                                                            }
-                                                        });
-                                                    }
-                                                });
-                                        }
-                                    }
-                                }
                             } else {
                                 ui.text(t!("settings-manage-host-hint"))
                                     .text_sm()

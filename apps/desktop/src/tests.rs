@@ -18,10 +18,10 @@ use tokio::net::TcpListener;
 use verre_client::ConnectionState;
 use verre_proto::{
     rpc::{
-        AgentsResult, AppInfo, AuthSession, FilePreviewContent, GitDiffResult, GitFileChange,
-        GitStatusResult, ProjectsResult, RpcRequest, RpcResponse, ThreadFindMatch,
-        ThreadOpenResult, ThreadRawResult, ThreadSideQuestionResult, ThreadsListResult,
-        WorkspaceFileResult,
+        AgentsResult, AppInfo, AuthSession, FilePreviewContent, FsEntry, FsListResult,
+        GitDiffResult, GitFileChange, GitStatusResult, ProjectsResult, RpcRequest, RpcResponse,
+        ThreadFindMatch, ThreadOpenResult, ThreadRawResult, ThreadSideQuestionResult,
+        ThreadsListResult, WorkspaceFileResult,
     },
     AgentAuth, AgentCapabilities, AgentInfo, AgentKind, AuthState, ConfigCategory, ConfigChoice,
     ConfigOption, ContentBlock, ForkCapabilities, InteractionRequest, Item, ItemKind, NoticeLevel,
@@ -48,6 +48,8 @@ use crate::{
             MessageEditAction,
         },
         hosts_dialog::PairFormState,
+        subagent::{subagent_activity, subagent_items},
+        tilde_path,
         timeline::{
             anchored_offset_after_prepend, format_resume_command, format_thread_as_markdown,
             show_timeline, QuestionDrafts, ThreadFindState, TimelineAction, TimelineScrollState,
@@ -310,6 +312,14 @@ fn verre_provider_icons_parse_and_decode_cleanly() {
         (16.0, 16.0),
     );
     assert!(!p.is_empty());
+    // Verre v0.7.8 (TRAE) & v0.7.9 (Rovo) provider marks
+    assert!(!parse_svg_path("M8.5 9h7M12 9v6.5", (0.0, 0.0, 24.0, 24.0), (16.0, 16.0)).is_empty());
+    assert!(!parse_svg_path(
+        "M6 20V4h7a4.5 4.5 0 0 1 0 9H6m6 0 6 7",
+        (0.0, 0.0, 24.0, 24.0),
+        (16.0, 16.0)
+    )
+    .is_empty());
     let bmp = cpui::Bitmap::from_png(include_bytes!("../assets/antigravity.png"));
     assert!(bmp.is_ok(), "embedded Verre antigravity.png must decode");
 }
@@ -342,6 +352,7 @@ fn composer_enter_sends_and_ctrl_enter_inserts_newline() {
                     usage: None,
                     rate_limits: &[],
                     has_cwd: false,
+                    new_thread: None,
                 },
             );
             if matches!(act, Some(ComposerAction::Send)) {
@@ -1548,6 +1559,7 @@ fn composer_renders_context_percent_meter_and_slash_command_autocomplete() {
                     usage: Some(&self.usage),
                     rate_limits: &self.rate_limits,
                     has_cwd: true,
+                    new_thread: None,
                 },
             );
         }
@@ -1691,4 +1703,561 @@ fn thread_find_markdown_export_and_resume_command_helpers() {
     assert!(md.contains("# Demo Chat"));
     assert!(md.contains("## User\n\nHello!"));
     assert!(md.contains("## Claude Code\n\nHi there."));
+}
+
+#[test]
+fn subagent_items_and_activity_match_verre_v0_7_7() {
+    let make_call = |output: Option<Value>, status: ToolStatus| ToolCall {
+        call_id: "call".into(),
+        kind: ToolKind::Agent,
+        name: Some("Agent".into()),
+        title: "Review".into(),
+        status,
+        input: None,
+        output,
+        content: vec![],
+        locations: vec![],
+        child_thread_ids: vec![],
+    };
+
+    // Reads nested steps at the call's ordinal when in_progress
+    let running_call = make_call(
+        Some(json!({
+            "result": null,
+            "subagentItems": [
+                { "id": "a", "ts": 2, "turnId": null, "kind": { "type": "agent_message", "text": "Looking\nmore", "streaming": false } },
+                { "id": "b", "ts": 3, "turnId": null, "kind": { "type": "turn_end", "stopReason": "end_turn", "usage": null, "durationMs": null } },
+            ],
+        })),
+        ToolStatus::InProgress,
+    );
+    let steps = subagent_items(&running_call, 7).expect("should parse subagent items");
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].id, "a");
+    assert_eq!(steps[0].ordinal, 7);
+    assert_eq!(subagent_activity(&steps), "Looking");
+
+    // Settles open steps once the call has ended and drops malformed ones
+    let stopped_call = make_call(
+        Some(json!({
+            "subagentItems": [
+                null,
+                {},
+                { "id": "x", "kind": null },
+                {
+                    "id": "a",
+                    "ts": 2,
+                    "turnId": null,
+                    "kind": {
+                        "type": "tool_call",
+                        "callId": "c1",
+                        "kind": "execute",
+                        "title": "Run",
+                        "status": "in_progress",
+                        "content": [],
+                        "locations": [],
+                        "childThreadIds": []
+                    }
+                }
+            ]
+        })),
+        ToolStatus::Cancelled,
+    );
+    let settled = subagent_items(&stopped_call, 7).expect("should keep valid step");
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0].id, "a");
+    assert_eq!(settled[0].ordinal, 0);
+    assert_eq!(subagent_activity(&settled), "Run");
+
+    // Filters out non-shown item kinds (e.g. user_message) while returning Some(vec![])
+    let user_only = make_call(
+        Some(json!({
+            "subagentItems": [
+                { "id": "p", "kind": { "type": "user_message", "content": [] } }
+            ]
+        })),
+        ToolStatus::InProgress,
+    );
+    assert_eq!(subagent_items(&user_only, 7).unwrap().len(), 0);
+
+    // Ignores calls without nested steps
+    for output in [
+        None,
+        Some(json!("text")),
+        Some(json!([])),
+        Some(json!({})),
+        Some(json!({ "subagentItems": [] })),
+        Some(json!({ "subagentItems": "x" })),
+    ] {
+        assert!(subagent_items(&make_call(output, ToolStatus::InProgress), 7).is_none());
+    }
+    assert_eq!(subagent_activity(&[]), "");
+}
+
+#[test]
+fn timeline_renders_claude_code_subagent_steps_and_failure_details() {
+    let _guard = LANG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    install_translations();
+    cpui::i18n::set_language("en-US");
+
+    let open = ThreadOpenResult {
+        thread: ThreadSummary {
+            id: "claude:subagent-1".into(),
+            agent_id: "claude".into(),
+            native_id: "subagent-1".into(),
+            title: "Subagent demo".into(),
+            preview: None,
+            cwd: Some("/work/app".into()),
+            created_at: None,
+            updated_at: 100,
+            source: ThreadSource::Verre,
+            origin: None,
+            status: ThreadStatus::Idle,
+            live: false,
+            resumable: true,
+            parent: None,
+            child_count: 0,
+            model: None,
+            archived: false,
+            pinned: false,
+            internal: false,
+            unseen_failure_id: None,
+        },
+        items: vec![
+            Item {
+                id: "call-running".into(),
+                ordinal: 1,
+                ts: Some(1_700_000_000_000),
+                turn_id: Some("t1".into()),
+                kind: ItemKind::ToolCall(ToolCall {
+                    call_id: "call-running".into(),
+                    kind: ToolKind::Agent,
+                    name: Some("Agent".into()),
+                    title: "Audit auth".into(),
+                    status: ToolStatus::InProgress,
+                    input: None,
+                    output: Some(json!({
+                        "subagentItems": [
+                            { "id": "s1", "ts": 1, "kind": { "type": "agent_message", "text": "Checking JWT middleware\ndetails", "streaming": false } }
+                        ]
+                    })),
+                    content: vec![],
+                    locations: vec![],
+                    child_thread_ids: vec![],
+                }),
+            },
+            Item {
+                id: "call-failed".into(),
+                ordinal: 2,
+                ts: Some(1_700_000_010_000),
+                turn_id: Some("t1".into()),
+                kind: ItemKind::ToolCall(ToolCall {
+                    call_id: "call-failed".into(),
+                    kind: ToolKind::Agent,
+                    name: Some("Agent".into()),
+                    title: "Run deploy check".into(),
+                    status: ToolStatus::Failed,
+                    input: None,
+                    output: Some(json!({
+                        "subagentItems": [
+                            { "id": "f1", "ts": 2, "kind": { "type": "agent_message", "text": "Inspecting config", "streaming": false } }
+                        ]
+                    })),
+                    content: vec![ToolContent::Text {
+                        text: "Permission denied on host".into(),
+                    }],
+                    locations: vec![],
+                    child_thread_ids: vec![],
+                }),
+            },
+        ],
+        has_more: false,
+        seq: 2,
+        options: vec![],
+        commands: vec![],
+        usage: ThreadUsage::default(),
+        queue: vec![],
+    };
+
+    struct SubagentTimelineApp {
+        timeline: verre_client::ThreadTimeline,
+        drafts: QuestionDrafts,
+        scroll: TimelineScrollState,
+        find: ThreadFindState,
+    }
+    impl cpui::App for SubagentTimelineApp {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            let _ = show_timeline(
+                ui,
+                &self.timeline,
+                &[],
+                &[],
+                &mut self.drafts,
+                &mut self.scroll,
+                &mut self.find,
+            );
+        }
+    }
+
+    let mut drafts = QuestionDrafts::default();
+    drafts.expanded_steps.insert("call-failed".into());
+    let app = SubagentTimelineApp {
+        timeline: verre_client::ThreadTimeline::from_open(open),
+        drafts,
+        scroll: TimelineScrollState::default(),
+        find: ThreadFindState::default(),
+    };
+    let mut harness = Harness::with(Setup::new().size(960, 680), app);
+    harness.frame();
+
+    let labels: Vec<String> = harness
+        .all(Role::Label)
+        .into_iter()
+        .filter_map(|e| e.name().map(ToOwned::to_owned))
+        .collect();
+    // Both subagent calls stay top-level (not folded into a StepGroup) with "Subagent" prefix
+    assert!(
+        labels.iter().any(|l| l == "Subagent"),
+        "expected Subagent label, got: {labels:?}"
+    );
+    // Collapsed running subagent previews its last activity line
+    assert!(
+        labels.iter().any(|l| l.contains("Checking JWT middleware")),
+        "expected live subagent activity preview, got: {labels:?}"
+    );
+    // Expanded failed subagent renders both nested step text AND failure content
+    assert!(
+        labels.iter().any(|l| l.contains("Inspecting config")),
+        "expected nested subagent step, got: {labels:?}"
+    );
+    assert!(
+        labels
+            .iter()
+            .any(|l| l.contains("Permission denied on host")),
+        "expected failure reason content to remain visible, got: {labels:?}"
+    );
+}
+
+#[test]
+fn add_project_via_folder_browser_from_sidebar_and_new_thread_project_picker() {
+    let _guard = LANG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    install_translations();
+
+    assert_eq!(
+        tilde_path("/home/dev/work/app", Some("/home/dev")),
+        "~/work/app"
+    );
+    assert_eq!(tilde_path("/home/dev", Some("/home/dev")), "~");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    #[derive(Default)]
+    struct HostBrowserMock {
+        projects: Mutex<Vec<Project>>,
+        added_paths: Mutex<Vec<String>>,
+        listed_paths: Mutex<Vec<Option<String>>>,
+    }
+
+    let mock_state = Arc::new(HostBrowserMock {
+        projects: Mutex::new(vec![Project {
+            path: "/home/dev/existing".into(),
+            name: "existing".into(),
+            exists: true,
+            pinned: false,
+            hidden: false,
+            added: true,
+            thread_count: 0,
+            last_activity_at: Some(1_700_000_000_000),
+            root_thread_count: 0,
+            last_root_activity_at: Some(1_700_000_000_000),
+        }]),
+        added_paths: Mutex::new(vec![]),
+        listed_paths: Mutex::new(vec![]),
+    });
+
+    let server_url = rt.block_on(async {
+        let state_for_ws = mock_state.clone();
+        let router = Router::new().route(
+            "/api/ws",
+            get(move |ws: WebSocketUpgrade| {
+                let st = state_for_ws.clone();
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        while let Some(Ok(Message::Text(text))) = socket.recv().await {
+                            let Ok(req) = serde_json::from_str::<RpcRequest>(&text) else {
+                                continue;
+                            };
+                            let result = match req.method.as_str() {
+                                "app.hello" => serde_json::to_value(AppInfo {
+                                    version: "0.7.9".into(),
+                                    protocol_version: PROTOCOL_VERSION,
+                                    platform: "linux".into(),
+                                    hostname: "dev-host".into(),
+                                    home_dir: "/home/dev".into(),
+                                    data_dir: "/home/dev/.verre".into(),
+                                    quick_chat_dirs: vec![],
+                                    builtin_agent_ids: vec![
+                                        "claude".into(),
+                                        "trae".into(),
+                                        "rovo".into(),
+                                    ],
+                                    manage_host: true,
+                                    remote_client: true,
+                                    index_error: None,
+                                })
+                                .unwrap(),
+                                "agents.list" => serde_json::to_value(AgentsResult {
+                                    agents: vec![AgentInfo {
+                                        id: "claude".into(),
+                                        name: "Claude Code".into(),
+                                        kind: AgentKind::Claude,
+                                        installed: true,
+                                        path: Some("/usr/bin/claude".into()),
+                                        version: Some("1.0.0".into()),
+                                        auth: AgentAuth {
+                                            state: AuthState::Ok,
+                                            methods: vec![],
+                                            account: None,
+                                            provider: None,
+                                            endpoint: None,
+                                        },
+                                        capabilities: AgentCapabilities::default(),
+                                        error: None,
+                                        rate_limits: vec![],
+                                        rate_limits_updated_at: None,
+                                        rate_limits_source: None,
+                                        rate_limits_external: false,
+                                    }],
+                                })
+                                .unwrap(),
+                                "projects.list" => serde_json::to_value(ProjectsResult {
+                                    projects: st.projects.lock().unwrap().clone(),
+                                })
+                                .unwrap(),
+                                "threads.list" | "threads.active" => {
+                                    serde_json::to_value(ThreadsListResult {
+                                        threads: vec![],
+                                        next_cursor: None,
+                                    })
+                                    .unwrap()
+                                }
+                                "agents.options" => json!({
+                                    "options": [],
+                                    "commands": [],
+                                    "needsSession": false
+                                }),
+                                "fs.list" => {
+                                    let requested = req
+                                        .params
+                                        .get("path")
+                                        .and_then(|v| v.as_str())
+                                        .map(ToOwned::to_owned);
+                                    st.listed_paths.lock().unwrap().push(requested.clone());
+                                    let listing = match requested.as_deref() {
+                                        None | Some("/home/dev") => FsListResult {
+                                            path: "/home/dev".into(),
+                                            parent: Some("/home".into()),
+                                            entries: vec![
+                                                FsEntry {
+                                                    name: "code".into(),
+                                                    path: "/home/dev/code".into(),
+                                                    is_dir: true,
+                                                },
+                                                FsEntry {
+                                                    name: "README.md".into(),
+                                                    path: "/home/dev/README.md".into(),
+                                                    is_dir: false,
+                                                },
+                                            ],
+                                        },
+                                        Some("/home/dev/code") => FsListResult {
+                                            path: "/home/dev/code".into(),
+                                            parent: Some("/home/dev".into()),
+                                            entries: vec![FsEntry {
+                                                name: "my-new-app".into(),
+                                                path: "/home/dev/code/my-new-app".into(),
+                                                is_dir: true,
+                                            }],
+                                        },
+                                        Some(other) => FsListResult {
+                                            path: other.into(),
+                                            parent: Some("/home/dev/code".into()),
+                                            entries: vec![],
+                                        },
+                                    };
+                                    serde_json::to_value(listing).unwrap()
+                                }
+                                "projects.add" => {
+                                    let p = req
+                                        .params
+                                        .get("path")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_owned();
+                                    let name = p
+                                        .rsplit('/')
+                                        .find(|s| !s.is_empty())
+                                        .unwrap_or("project")
+                                        .to_owned();
+                                    st.added_paths.lock().unwrap().push(p.clone());
+                                    let proj = Project {
+                                        path: p,
+                                        name,
+                                        exists: true,
+                                        pinned: false,
+                                        hidden: false,
+                                        added: true,
+                                        thread_count: 0,
+                                        last_activity_at: Some(1_700_000_200_000),
+                                        root_thread_count: 0,
+                                        last_root_activity_at: Some(1_700_000_200_000),
+                                    };
+                                    st.projects.lock().unwrap().push(proj.clone());
+                                    serde_json::to_value(proj).unwrap()
+                                }
+                                _ => json!({}),
+                            };
+                            let resp = RpcResponse {
+                                id: req.id,
+                                result: Some(result),
+                                error: None,
+                            };
+                            let _ = socket
+                                .send(Message::Text(serde_json::to_string(&resp).unwrap().into()))
+                                .await;
+                        }
+                    })
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        format!("http://{addr}")
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = ConfigStore::load_from(dir.path().join("config.json"));
+    store.config.language = LanguagePref::EnUs;
+    store.upsert_host(HostProfile {
+        id: "h1".into(),
+        name: "dev-host".into(),
+        url: server_url,
+        session: "00112233445566778899aabbccddeeff.00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff".into(),
+        device_name: "Laptop".into(),
+        manage_host: true,
+        last_connected_at: None,
+    });
+
+    let app = VerreRemoteApp::new(store, None, None).unwrap();
+    let mut harness = Harness::with(Setup::new().size(1280, 820), app);
+    harness.app.connect_active_host();
+
+    let wait_until = |h: &mut Harness<VerreRemoteApp>, pred: &dyn Fn(&VerreRemoteApp) -> bool| {
+        for _ in 0..80 {
+            h.frame();
+            if pred(&h.app) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        false
+    };
+
+    assert!(wait_until(&mut harness, &|a| {
+        matches!(a.connection, ConnectionState::Connected { .. })
+            && a.app_info.as_ref().is_some_and(|i| i.manage_host)
+            && !a.projects.is_empty()
+    }));
+
+    // 1. Click "Add project" in the sidebar -> opens Verre-style FolderBrowser (NOT Settings!)
+    harness.click(Role::Button, "Add project");
+    harness.frame();
+    assert!(
+        harness.find(Role::Dialog, "Select folder").is_some(),
+        "Add project button should open the Select folder dialog"
+    );
+    assert!(wait_until(&mut harness, &|a| {
+        a.folder_browser
+            .current_listing()
+            .is_some_and(|l| l.path == "/home/dev")
+    }));
+
+    // 2. Click into "code" folder on remote host -> navigates via fs.list("/home/dev/code")
+    harness.click(Role::Label, "code");
+    harness.frame();
+    assert!(wait_until(&mut harness, &|a| {
+        a.folder_browser
+            .current_listing()
+            .is_some_and(|l| l.path == "/home/dev/code")
+    }));
+
+    // 3. Click into "my-new-app" folder and click "Select folder" -> calls projects.add
+    harness.click(Role::Label, "my-new-app");
+    harness.frame();
+    assert!(wait_until(&mut harness, &|a| {
+        a.folder_browser
+            .current_listing()
+            .is_some_and(|l| l.path == "/home/dev/code/my-new-app")
+    }));
+    harness.click(Role::Button, "Select folder");
+    harness.frame();
+
+    assert!(wait_until(&mut harness, &|a| {
+        a.projects
+            .iter()
+            .any(|p| p.path == "/home/dev/code/my-new-app")
+            && a.creating_new_thread
+    }));
+    assert_eq!(
+        mock_state.added_paths.lock().unwrap().as_slice(),
+        &["/home/dev/code/my-new-app".to_string()]
+    );
+
+    // 4. On New Thread screen, verify ProjectPicker trigger is shown, opens popover, and "Add folder…"
+    // opens FolderBrowser where the user can enter a custom host path and add it directly.
+    harness.frame();
+    let labels: Vec<String> = harness
+        .all(Role::Label)
+        .into_iter()
+        .filter_map(|e| e.name().map(ToOwned::to_owned))
+        .collect();
+    assert!(
+        labels.iter().any(|l| l == "my-new-app") && labels.iter().any(|l| l == "~/code/my-new-app"),
+        "expected New Thread hero & ProjectPicker to show added project, got: {labels:?}"
+    );
+
+    harness.click(Role::Label, "~/code/my-new-app");
+    harness.frame();
+    harness.click(Role::Button, "Add folder…");
+    harness.frame();
+    assert!(
+        harness.find(Role::Dialog, "Select folder").is_some(),
+        "Add folder… inside ProjectPicker should open the Select folder dialog"
+    );
+    assert!(wait_until(&mut harness, &|a| {
+        a.folder_browser
+            .current_listing()
+            .is_some_and(|l| l.path == "/home/dev")
+    }));
+    harness.app.folder_browser.typed_path = "/home/dev/custom-repo".into();
+    harness.frame();
+    harness.click(Role::Button, "Select folder");
+    harness.frame();
+
+    assert!(wait_until(&mut harness, &|a| {
+        a.projects.iter().any(|p| p.path == "/home/dev/custom-repo")
+    }));
+    assert_eq!(
+        mock_state.added_paths.lock().unwrap().as_slice(),
+        &[
+            "/home/dev/code/my-new-app".to_string(),
+            "/home/dev/custom-repo".to_string(),
+        ]
+    );
 }

@@ -152,7 +152,12 @@ pub enum BridgeEvent {
         result: Result<RemoteStatus, String>,
     },
     HostDirLoaded {
+        request_id: u64,
         result: Result<FsListResult, String>,
+    },
+    ProjectAdded {
+        host_id: String,
+        result: Result<Project, String>,
     },
     PairFinished {
         result: Result<PairSuccess, String>,
@@ -449,6 +454,26 @@ impl ClientBridge {
         };
         self.runtime.spawn(async move {
             client.refresh_all().await;
+        });
+    }
+
+    pub fn refresh_agents(&self) {
+        let Some((_, client)) = self.current_client() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime.spawn(async move {
+            if let Err(err) = client.agents_refresh().await {
+                emit_with(
+                    &tx,
+                    &waker,
+                    BridgeEvent::ActionNotice {
+                        tone_danger: true,
+                        message: format!("Could not refresh agents: {err}"),
+                    },
+                );
+            }
         });
     }
 
@@ -1106,7 +1131,7 @@ impl ClientBridge {
         });
     }
 
-    pub fn list_host_dir(&self, path: Option<String>) {
+    pub fn list_host_dir(&self, request_id: u64, path: Option<String>) {
         let Some((_, client)) = self.current_client() else {
             return;
         };
@@ -1114,38 +1139,29 @@ impl ClientBridge {
         let waker = self.waker.clone();
         self.runtime.spawn(async move {
             let result = client.fs_list(path).await.map_err(|e| e.to_string());
-            emit_with(&tx, &waker, BridgeEvent::HostDirLoaded { result });
+            emit_with(
+                &tx,
+                &waker,
+                BridgeEvent::HostDirLoaded { request_id, result },
+            );
         });
     }
 
     pub fn add_project(&self, path: String) {
-        let Some((_, client)) = self.current_client() else {
+        let Some((host_id, client)) = self.current_client() else {
             return;
         };
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         self.runtime.spawn(async move {
-            match client.projects_add(path).await {
+            let result = match client.projects_add(path).await {
                 Ok(project) => {
                     let _ = client.projects_list().await;
-                    emit_with(
-                        &tx,
-                        &waker,
-                        BridgeEvent::ActionNotice {
-                            tone_danger: false,
-                            message: format!("Added project {}", project.name),
-                        },
-                    );
+                    Ok(project)
                 }
-                Err(err) => emit_with(
-                    &tx,
-                    &waker,
-                    BridgeEvent::ActionNotice {
-                        tone_danger: true,
-                        message: format!("Could not add project: {err}"),
-                    },
-                ),
-            }
+                Err(err) => Err(err.to_string()),
+            };
+            emit_with(&tx, &waker, BridgeEvent::ProjectAdded { host_id, result });
         });
     }
 

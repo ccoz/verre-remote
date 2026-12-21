@@ -355,3 +355,5 @@ folder-empty = 空文件夹
 folder-path = 路径
 project-added-toast = 已添加项目 { $name }
 project-add-failed = 添加项目失败：{ $error }
+item-turn-tokens = { $input } 输入 · { $output } 输出
+thread-forked = 已分叉新会话

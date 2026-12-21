@@ -355,3 +355,5 @@ folder-empty = Empty folder
 folder-path = Path
 project-added-toast = Added project { $name }
 project-add-failed = Could not add project: { $error }
+item-turn-tokens = { $input } in · { $output } out
+thread-forked = Forked conversation

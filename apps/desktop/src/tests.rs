@@ -18,10 +18,10 @@ use tokio::net::TcpListener;
 use verre_client::ConnectionState;
 use verre_proto::{
     rpc::{
-        AgentsResult, AppInfo, AuthSession, FilePreviewContent, FsEntry, FsListResult,
-        GitDiffResult, GitFileChange, GitStatusResult, ProjectsResult, RpcRequest, RpcResponse,
-        ThreadFindMatch, ThreadOpenResult, ThreadRawResult, ThreadSideQuestionResult,
-        ThreadsListResult, WorkspaceFileResult,
+        AgentsResult, AppInfo, AuthSession, BadgeParams, BadgeTone, FilePreviewContent, FsEntry,
+        FsListResult, GitDiffResult, GitFileChange, GitStatusResult, ProjectsResult, RpcRequest,
+        RpcResponse, Settings, ThreadFindMatch, ThreadOpenResult, ThreadRawResult,
+        ThreadSideQuestionResult, ThreadsListResult, WorkspaceFileResult,
     },
     AgentAuth, AgentCapabilities, AgentInfo, AgentKind, AuthState, ConfigCategory, ConfigChoice,
     ConfigOption, ContentBlock, ForkCapabilities, InteractionRequest, Item, ItemKind, NoticeLevel,
@@ -31,7 +31,7 @@ use verre_proto::{
 };
 
 use crate::{
-    app::VerreRemoteApp,
+    app::{compute_badge_state, VerreRemoteApp},
     hosts::{ConfigStore, HostProfile},
     i18n::{install_translations, translations, LanguagePref},
     markdown::{parse_blocks, Block},
@@ -2259,5 +2259,353 @@ fn add_project_via_folder_browser_from_sidebar_and_new_thread_project_picker() {
             "/home/dev/code/my-new-app".to_string(),
             "/home/dev/custom-repo".to_string(),
         ]
+    );
+}
+
+#[test]
+fn multi_turn_timeline_allows_forking_from_any_ai_reply() {
+    let _guard = LANG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    install_translations();
+    cpui::i18n::set_language("en-US");
+
+    let base_thread = |status: ThreadStatus| ThreadSummary {
+        id: "claude:multi-1".into(),
+        agent_id: "claude".into(),
+        native_id: "multi-1".into(),
+        title: "Multi-turn fork test".into(),
+        preview: None,
+        cwd: Some("/workspace/app".into()),
+        created_at: Some(1_700_000_000_000),
+        updated_at: 1_700_000_090_000,
+        source: ThreadSource::Verre,
+        origin: None,
+        status,
+        live: false,
+        resumable: true,
+        parent: None,
+        child_count: 0,
+        model: None,
+        archived: false,
+        pinned: false,
+        internal: false,
+        unseen_failure_id: None,
+    };
+    let agents = vec![AgentInfo {
+        id: "claude".into(),
+        name: "Claude Code".into(),
+        kind: AgentKind::Claude,
+        installed: true,
+        version: Some("1.0.0".into()),
+        path: Some("/usr/local/bin/claude".into()),
+        auth: AgentAuth {
+            state: AuthState::Ok,
+            methods: vec![],
+            account: None,
+            provider: None,
+            endpoint: None,
+        },
+        capabilities: AgentCapabilities {
+            resume: true,
+            fork: ForkCapabilities {
+                whole: true,
+                at_turn: true,
+            },
+            ..Default::default()
+        },
+        error: None,
+        rate_limits: vec![],
+        rate_limits_updated_at: None,
+        rate_limits_source: None,
+        rate_limits_external: false,
+    }];
+
+    // Deliberately keep timeline.thread as Running while `threads` holds Idle to also verify
+    // freshest-summary sync, and insert empty reasoning + trailing tool call before TurnEnds.
+    let timeline = verre_client::ThreadTimeline::from_open(ThreadOpenResult {
+        thread: base_thread(ThreadStatus::Running),
+        items: vec![
+            // Turn 1: answer followed by an empty non-streaming reasoning item before TurnEnd
+            Item {
+                id: "u1".into(),
+                ordinal: 1,
+                ts: Some(1_700_000_001_000),
+                turn_id: Some("turn-1".into()),
+                kind: ItemKind::UserMessage {
+                    content: vec![ContentBlock::Text {
+                        text: "Question 1".into(),
+                    }],
+                },
+            },
+            Item {
+                id: "a1".into(),
+                ordinal: 2,
+                ts: Some(1_700_000_002_000),
+                turn_id: Some("turn-1".into()),
+                kind: ItemKind::AgentMessage {
+                    text: "Reply 1".into(),
+                    streaming: false,
+                },
+            },
+            Item {
+                id: "r1-empty".into(),
+                ordinal: 3,
+                ts: Some(1_700_000_002_500),
+                turn_id: Some("turn-1".into()),
+                kind: ItemKind::Reasoning {
+                    text: "   ".into(),
+                    streaming: false,
+                },
+            },
+            Item {
+                id: "e1".into(),
+                ordinal: 4,
+                ts: Some(1_700_000_003_000),
+                turn_id: Some("turn-1".into()),
+                kind: ItemKind::TurnEnd {
+                    stop_reason: StopReason::EndTurn,
+                    duration_ms: Some(1500),
+                    usage: None,
+                },
+            },
+            // Turn 2: answer followed by a tool call before TurnEnd (previously detached!)
+            Item {
+                id: "u2".into(),
+                ordinal: 5,
+                ts: Some(1_700_000_004_000),
+                turn_id: Some("turn-2".into()),
+                kind: ItemKind::UserMessage {
+                    content: vec![ContentBlock::Text {
+                        text: "Question 2".into(),
+                    }],
+                },
+            },
+            Item {
+                id: "a2".into(),
+                ordinal: 6,
+                ts: Some(1_700_000_005_000),
+                turn_id: Some("turn-2".into()),
+                kind: ItemKind::AgentMessage {
+                    text: "Reply 2".into(),
+                    streaming: false,
+                },
+            },
+            Item {
+                id: "tc2".into(),
+                ordinal: 7,
+                ts: Some(1_700_000_006_000),
+                turn_id: Some("turn-2".into()),
+                kind: ItemKind::ToolCall(ToolCall {
+                    call_id: "c2".into(),
+                    kind: ToolKind::Read,
+                    name: Some("Read".into()),
+                    title: "Read Cargo.toml".into(),
+                    status: ToolStatus::Completed,
+                    input: None,
+                    output: None,
+                    content: vec![],
+                    locations: vec![],
+                    child_thread_ids: vec![],
+                }),
+            },
+            Item {
+                id: "e2".into(),
+                ordinal: 8,
+                ts: Some(1_700_000_007_000),
+                turn_id: Some("turn-2".into()),
+                kind: ItemKind::TurnEnd {
+                    stop_reason: StopReason::EndTurn,
+                    duration_ms: Some(2300),
+                    usage: Some(TokenUsage {
+                        input: Some(1200),
+                        output: Some(340),
+                        cached_input: None,
+                        reasoning: None,
+                        context_used: None,
+                        context_window: None,
+                    }),
+                },
+            },
+            // Turn 3: latest reply
+            Item {
+                id: "u3".into(),
+                ordinal: 9,
+                ts: Some(1_700_000_008_000),
+                turn_id: Some("turn-3".into()),
+                kind: ItemKind::UserMessage {
+                    content: vec![ContentBlock::Text {
+                        text: "Question 3".into(),
+                    }],
+                },
+            },
+            Item {
+                id: "a3".into(),
+                ordinal: 10,
+                ts: Some(1_700_000_009_000),
+                turn_id: Some("turn-3".into()),
+                kind: ItemKind::AgentMessage {
+                    text: "Reply 3".into(),
+                    streaming: false,
+                },
+            },
+            Item {
+                id: "e3".into(),
+                ordinal: 11,
+                ts: Some(1_700_000_010_000),
+                turn_id: Some("turn-3".into()),
+                kind: ItemKind::TurnEnd {
+                    stop_reason: StopReason::EndTurn,
+                    duration_ms: Some(900),
+                    usage: None,
+                },
+            },
+        ],
+        has_more: false,
+        seq: 11,
+        options: vec![],
+        commands: vec![],
+        usage: ThreadUsage::default(),
+        queue: vec![],
+    });
+
+    struct MultiTurnApp {
+        timeline: verre_client::ThreadTimeline,
+        threads: Vec<ThreadSummary>,
+        agents: Vec<AgentInfo>,
+        drafts: QuestionDrafts,
+        scroll: TimelineScrollState,
+        find: ThreadFindState,
+        last_action: Option<TimelineAction>,
+    }
+
+    impl cpui::App for MultiTurnApp {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            if let Some(a) = show_timeline(
+                ui,
+                &self.timeline,
+                &self.threads,
+                &self.agents,
+                &mut self.drafts,
+                &mut self.scroll,
+                &mut self.find,
+            ) {
+                self.last_action = Some(a);
+            }
+        }
+    }
+
+    let mut harness = Harness::with(
+        Setup::new().size(900, 1200),
+        MultiTurnApp {
+            timeline,
+            threads: vec![base_thread(ThreadStatus::Idle)],
+            agents,
+            drafts: QuestionDrafts::default(),
+            scroll: TimelineScrollState::default(),
+            find: ThreadFindState::default(),
+            last_action: None,
+        },
+    );
+    harness.frame();
+
+    let fork_buttons: Vec<_> = harness
+        .all(Role::Button)
+        .into_iter()
+        .filter(|b| b.name() == Some("Fork from here"))
+        .collect();
+    assert_eq!(
+        fork_buttons.len(),
+        3,
+        "every AI reply turn must render its own Fork from here button"
+    );
+
+    for (idx, expected_turn) in ["turn-1", "turn-2", "turn-3"].into_iter().enumerate() {
+        let buttons: Vec<_> = harness
+            .all(Role::Button)
+            .into_iter()
+            .filter(|b| b.name() == Some("Fork from here"))
+            .collect();
+        let rect = buttons[idx].node.bounds().expect("fork button bounds");
+        harness.app.last_action = None;
+        harness.click_at((
+            ((rect.x0 + rect.x1) * 0.5) as f32,
+            ((rect.y0 + rect.y1) * 0.5) as f32,
+        ));
+        assert!(
+            matches!(
+                harness.app.last_action,
+                Some(TimelineAction::ForkThread {
+                    turn_id: Some(ref tid)
+                }) if tid == expected_turn
+            ),
+            "clicking fork button #{idx} should fork at {expected_turn}, got {:?}",
+            harness.app.last_action.as_ref().map(|_| expected_turn)
+        );
+    }
+}
+
+#[test]
+fn badge_state_and_verre_v0_7_10_proto_defaults() {
+    assert_eq!(Settings::default().idle_release_minutes, 60);
+
+    let decoded: BadgeParams = serde_json::from_str(r#"{"count":3,"tone":"input"}"#).unwrap();
+    assert_eq!(
+        decoded,
+        BadgeParams {
+            count: 3,
+            tone: BadgeTone::Input
+        }
+    );
+    let default_tone: BadgeParams = serde_json::from_str(r#"{"count":2}"#).unwrap();
+    assert_eq!(default_tone.tone, BadgeTone::Attention);
+
+    let mk = |id: &str, status: ThreadStatus, archived: bool, child: bool| ThreadSummary {
+        id: id.into(),
+        agent_id: "claude".into(),
+        native_id: id.into(),
+        title: id.into(),
+        preview: None,
+        cwd: None,
+        created_at: None,
+        updated_at: 1,
+        source: ThreadSource::Verre,
+        origin: None,
+        status,
+        live: false,
+        resumable: true,
+        parent: child.then(|| verre_proto::ThreadParent {
+            thread_id: "parent".into(),
+            call_id: None,
+            confidence: verre_proto::LinkConfidence::Exact,
+        }),
+        child_count: 0,
+        model: None,
+        archived,
+        pinned: false,
+        internal: false,
+        unseen_failure_id: None,
+    };
+
+    let unread: std::collections::HashSet<String> = ["t1".into(), "archived".into()].into();
+    let threads = vec![
+        mk("t1", ThreadStatus::Idle, false, false),
+        mk("archived", ThreadStatus::Idle, true, false),
+        mk("child", ThreadStatus::AwaitingInput, false, true),
+    ];
+    assert_eq!(
+        compute_badge_state(&threads, &unread),
+        BadgeParams {
+            count: 1,
+            tone: BadgeTone::Attention
+        }
+    );
+
+    let mut with_input = threads;
+    with_input.push(mk("t2", ThreadStatus::AwaitingInput, false, false));
+    assert_eq!(
+        compute_badge_state(&with_input, &unread),
+        BadgeParams {
+            count: 2,
+            tone: BadgeTone::Input
+        }
     );
 }

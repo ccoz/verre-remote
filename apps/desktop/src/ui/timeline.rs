@@ -1,17 +1,18 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use cpui::{t, IconName, Key, ScrollMetrics, Ui};
+use cpui::{t, IconName, Key, ScrollMetrics, Side, Ui};
 use verre_client::ThreadTimeline;
 use verre_proto::{
     rpc::ThreadFindMatch, AgentInfo, ContentBlock, InteractionRequest, Item, ItemKind, NoticeLevel,
     PermissionOptionKind, PlanStatus, RequestBody, RequestResolution, StopReason, ThreadStatus,
-    ThreadSummary, ToolCall, ToolContent, ToolKind, ToolStatus,
+    ThreadSummary, TokenUsage, ToolCall, ToolContent, ToolKind, ToolStatus,
 };
 
 use crate::{
     markdown::{render_markdown, render_unified_diff},
     theme::semantics,
     ui::{
+        composer::format_tokens,
         draw_agent_badge, draw_brain_icon, format_clock_time, format_duration,
         history_edit::{is_native_fork_turn_id, resolve_message_edit_actions, MessageEditAction},
         subagent::{subagent_activity, subagent_items},
@@ -214,6 +215,7 @@ struct TurnCapabilities<'a> {
     last_turn_end_id: Option<&'a str>,
     last_user_message_id: Option<&'a str>,
     edit_actions: HashMap<String, MessageEditAction>,
+    answers: TurnAnswers<'a>,
 }
 
 impl TurnCapabilities<'_> {
@@ -232,31 +234,181 @@ impl TurnCapabilities<'_> {
     }
 }
 
+struct TurnAnswers<'a> {
+    /// Full combined answer markdown per `TurnEnd` item ID (matching Verre's `answersByTurn.ends`).
+    ends: HashMap<&'a str, String>,
+    /// Copy-only fallback answer markdown for turns whose native history recorded no `TurnEnd`.
+    fallbacks: HashMap<&'a str, String>,
+}
+
 enum TimelineBlock<'a> {
     Single(&'a Item),
-    /// A tool call that spawned one or more delegated child threads; stays top-level with its
-    /// Verre delegation card (`委派给 Antigravity ... 查看 →`) right beneath it.
+    /// A tool call that spawned delegated child threads or inline subagent steps; stays top-level.
     DelegatedCall(&'a Item),
-    /// Consecutive Reasoning / ToolCall / Info Notice / folded preamble narration items folded
-    /// into one calm Verre WorkLog group with a left hairline guide when expanded.
+    /// Consecutive Reasoning / ToolCall / Info Notice / resolved Request / folded preamble items
+    /// folded into one calm Verre WorkLog group with a left hairline guide when expanded.
     StepGroup(Vec<&'a Item>),
-    /// AgentMessage paired with its immediately following TurnEnd metadata so the compact
-    /// `[Copy] [Raw] 15s` footer sits directly beneath the answer, matching Verre desktop.
-    AgentTurn {
-        message: &'a Item,
-        turn_end: Option<&'a Item>,
-    },
+}
+
+fn is_startup_config_notice(text: &str) -> bool {
+    text.contains("unrecognized configuration setting")
+        || text.contains("Under-development features enabled:")
+        || text.contains("suppress_unstable_features_warning")
+}
+
+fn is_visible_item(item: &Item) -> bool {
+    match &item.kind {
+        ItemKind::AgentMessage { text, streaming } | ItemKind::Reasoning { text, streaming } => {
+            *streaming || !text.trim().is_empty()
+        }
+        _ => true,
+    }
+}
+
+fn is_unsettled(item: &Item) -> bool {
+    match &item.kind {
+        ItemKind::AgentMessage { streaming, .. } | ItemKind::Reasoning { streaming, .. } => {
+            *streaming
+        }
+        ItemKind::ToolCall(call) => {
+            matches!(call.status, ToolStatus::Pending | ToolStatus::InProgress)
+        }
+        ItemKind::Request(req) => req.resolution.is_none(),
+        _ => false,
+    }
+}
+
+fn is_log_item(item: &Item) -> bool {
+    match &item.kind {
+        ItemKind::Reasoning { .. } | ItemKind::ToolCall(_) | ItemKind::Notice { .. } => true,
+        ItemKind::Request(req) => req.resolution.is_some(),
+        _ => false,
+    }
+}
+
+fn block_top_padding(prev: Option<&TimelineBlock<'_>>, curr: &TimelineBlock<'_>) -> f32 {
+    let Some(prev) = prev else {
+        return 0.0;
+    };
+    let prev_item = match prev {
+        TimelineBlock::Single(item) | TimelineBlock::DelegatedCall(item) => *item,
+        TimelineBlock::StepGroup(items) => items[items.len() - 1],
+    };
+    let curr_item = match curr {
+        TimelineBlock::Single(item) | TimelineBlock::DelegatedCall(item) => *item,
+        TimelineBlock::StepGroup(items) => items[0],
+    };
+    if matches!(curr_item.kind, ItemKind::TurnEnd { .. }) {
+        return 4.0;
+    }
+    if matches!(prev_item.kind, ItemKind::TurnEnd { .. })
+        || matches!(curr_item.kind, ItemKind::UserMessage { .. })
+    {
+        return 18.0;
+    }
+    let prev_log = matches!(prev, TimelineBlock::StepGroup(_)) || is_log_item(prev_item);
+    let curr_log = matches!(curr, TimelineBlock::StepGroup(_)) || is_log_item(curr_item);
+    if prev_log && curr_log {
+        return 2.0;
+    }
+    if prev_log || curr_log {
+        return 8.0;
+    }
+    12.0
+}
+
+/// Answer text per turn (1:1 port of Verre's `answersByTurn`).
+/// A real `TurnEnd` owns its turn's combined answer; a settled turn with no `TurnEnd` gets a
+/// copy-only fallback footer on its last settled `AgentMessage`.
+fn answers_by_turn<'a>(
+    items: &'a [Item],
+    running: bool,
+    preambles: &HashSet<&str>,
+) -> TurnAnswers<'a> {
+    let mut ends = HashMap::new();
+    let mut fallbacks = HashMap::new();
+    let mut seen_turns: HashSet<&str> = HashSet::new();
+    let mut texts: Vec<&'a str> = Vec::new();
+    let mut last_answer: Option<&'a str> = None;
+    let mut unsettled = false;
+
+    let close = |final_turn: bool,
+                 running: bool,
+                 texts: &mut Vec<&'a str>,
+                 last_answer: &mut Option<&'a str>,
+                 unsettled: &mut bool,
+                 fallbacks: &mut HashMap<&'a str, String>| {
+        if let Some(ans_id) = *last_answer {
+            if !texts.is_empty() && !*unsettled && !(final_turn && running) {
+                fallbacks.insert(ans_id, texts.join("\n\n"));
+            }
+        }
+        texts.clear();
+        *last_answer = None;
+        *unsettled = false;
+    };
+
+    for item in items {
+        match &item.kind {
+            ItemKind::UserMessage { .. } => {
+                let opens_turn = match item.turn_id.as_deref() {
+                    Some(tid) => seen_turns.insert(tid),
+                    None => true,
+                };
+                if opens_turn {
+                    close(
+                        false,
+                        running,
+                        &mut texts,
+                        &mut last_answer,
+                        &mut unsettled,
+                        &mut fallbacks,
+                    );
+                }
+            }
+            ItemKind::TurnEnd { .. } => {
+                ends.insert(item.id.as_str(), texts.join("\n\n"));
+                texts.clear();
+                last_answer = None;
+                unsettled = false;
+            }
+            _ => {
+                if is_unsettled(item) {
+                    unsettled = true;
+                }
+                if let ItemKind::AgentMessage {
+                    text,
+                    streaming: false,
+                } = &item.kind
+                {
+                    if !preambles.contains(item.id.as_str()) && !text.trim().is_empty() {
+                        texts.push(text.as_str());
+                        last_answer = Some(item.id.as_str());
+                    }
+                }
+            }
+        }
+    }
+    close(
+        true,
+        running,
+        &mut texts,
+        &mut last_answer,
+        &mut unsettled,
+        &mut fallbacks,
+    );
+    TurnAnswers { ends, fallbacks }
 }
 
 /// Identifies intermediate agent narration superseded by later work in the same turn,
 /// mirroring native Verre's `foldedPreambleIds`.
-fn folded_preamble_ids(items: &[Item], running: bool) -> HashSet<&str> {
+fn folded_preamble_ids<'a>(items: &[&'a Item], running: bool) -> HashSet<&'a str> {
     let mut folded = HashSet::new();
-    let mut spans: Vec<Vec<&Item>> = Vec::new();
-    let mut seen_turns: HashSet<&str> = HashSet::new();
-    let mut current: Vec<&Item> = Vec::new();
+    let mut spans: Vec<Vec<&'a Item>> = Vec::new();
+    let mut seen_turns: HashSet<&'a str> = HashSet::new();
+    let mut current: Vec<&'a Item> = Vec::new();
 
-    for item in items {
+    for &item in items {
         match &item.kind {
             ItemKind::UserMessage { .. } => {
                 let opens_turn = match item.turn_id.as_deref() {
@@ -330,53 +482,60 @@ fn is_foldable(item: &Item, preambles: &HashSet<&str>) -> bool {
             level: NoticeLevel::Info,
             ..
         } => true,
+        ItemKind::Notice {
+            level: NoticeLevel::Warning,
+            text,
+            ..
+        } => is_startup_config_notice(text),
+        ItemKind::Request(req) => req.resolution.is_some(),
         ItemKind::AgentMessage { .. } => preambles.contains(item.id.as_str()),
         _ => false,
     }
 }
 
-fn group_items(items: &[Item], running: bool) -> Vec<TimelineBlock<'_>> {
-    let preambles = folded_preamble_ids(items, running);
+fn build_rows<'a>(
+    items: &'a [Item],
+    running: bool,
+) -> (Vec<TimelineBlock<'a>>, TurnAnswers<'a>, Option<&'a str>) {
+    let visible: Vec<&'a Item> = items.iter().filter(|it| is_visible_item(it)).collect();
+    let preambles = folded_preamble_ids(&visible, running);
+    let answers = answers_by_turn(items, running, &preambles);
+
     let mut blocks = Vec::new();
     let mut i = 0;
-    while i < items.len() {
-        if is_foldable(&items[i], &preambles) {
+    while i < visible.len() {
+        if is_foldable(visible[i], &preambles) {
             let mut group = Vec::new();
-            while i < items.len() && is_foldable(&items[i], &preambles) {
-                group.push(&items[i]);
+            while i < visible.len() && is_foldable(visible[i], &preambles) {
+                group.push(visible[i]);
                 i += 1;
             }
             blocks.push(TimelineBlock::StepGroup(group));
         } else {
-            match &items[i].kind {
+            let item = visible[i];
+            match &item.kind {
                 ItemKind::ToolCall(call)
                     if !call.child_thread_ids.is_empty()
-                        || subagent_items(call, items[i].ordinal).is_some() =>
+                        || subagent_items(call, item.ordinal).is_some() =>
                 {
-                    blocks.push(TimelineBlock::DelegatedCall(&items[i]));
-                    i += 1;
-                }
-                ItemKind::AgentMessage { .. } => {
-                    let message = &items[i];
-                    let turn_end = if i + 1 < items.len()
-                        && matches!(items[i + 1].kind, ItemKind::TurnEnd { .. })
-                    {
-                        i += 2;
-                        Some(&items[i - 1])
-                    } else {
-                        i += 1;
-                        None
-                    };
-                    blocks.push(TimelineBlock::AgentTurn { message, turn_end });
+                    blocks.push(TimelineBlock::DelegatedCall(item));
                 }
                 _ => {
-                    blocks.push(TimelineBlock::Single(&items[i]));
-                    i += 1;
+                    blocks.push(TimelineBlock::Single(item));
                 }
             }
+            i += 1;
         }
     }
-    blocks
+
+    let last_turn_end_id = blocks.iter().rev().find_map(|block| match block {
+        TimelineBlock::Single(item) if matches!(item.kind, ItemKind::TurnEnd { .. }) => {
+            Some(item.id.as_str())
+        }
+        _ => None,
+    });
+
+    (blocks, answers, last_turn_end_id)
 }
 
 pub fn show_timeline(
@@ -523,13 +682,20 @@ pub fn show_timeline(
         && !scroll.loading_older
         && !scroll.away_from_bottom;
 
-    let is_running = timeline.thread.status == ThreadStatus::Running;
-    let blocks = group_items(&timeline.items, is_running);
+    // Prefer the freshest thread summary from `threads` (mirroring Verre's `s.threads[id] ?? s.open[id]?.summary`)
+    // so status transitions like Running -> Idle immediately enable per-turn fork & edit controls.
+    let summary = threads
+        .iter()
+        .find(|t| t.id == timeline.thread.id)
+        .unwrap_or(&timeline.thread);
 
-    let agent = agents.iter().find(|a| a.id == timeline.thread.agent_id);
-    let idle_and_editable = timeline.thread.resumable
+    let is_running = summary.status == ThreadStatus::Running;
+    let (blocks, answers, last_turn_end_id) = build_rows(&timeline.items, is_running);
+
+    let agent = agents.iter().find(|a| a.id == summary.agent_id);
+    let idle_and_editable = summary.resumable
         && !matches!(
-            timeline.thread.status,
+            summary.status,
             ThreadStatus::Running | ThreadStatus::AwaitingInput
         )
         && timeline.queue.is_empty()
@@ -551,12 +717,6 @@ pub fn show_timeline(
     } else {
         None
     };
-    let last_turn_end_id = timeline
-        .items
-        .iter()
-        .rev()
-        .find(|i| matches!(i.kind, ItemKind::TurnEnd { .. }))
-        .map(|i| i.id.as_str());
     let edit_actions = resolve_message_edit_actions(
         &timeline.items,
         timeline.has_more,
@@ -571,6 +731,7 @@ pub fn show_timeline(
         last_turn_end_id,
         last_user_message_id,
         edit_actions,
+        answers,
     };
 
     let scroll_resp = ui.key(("timeline-scroll", &timeline.thread.id), |ui| {
@@ -581,7 +742,7 @@ pub fn show_timeline(
         let (_, resp) = scroller.children_with_response(|ui| {
             // Centered reading column (max 760px, matching Verre's --chat-content-max-width)
             ui.column().w_fill().items_center().children(|ui| {
-                ui.column().w_fill().max_w(760).gap(16).children(|ui| {
+                ui.column().w_fill().max_w(760).gap(0).children(|ui| {
                     if scroll.loading_older {
                         ui.row()
                             .w_fill()
@@ -627,7 +788,9 @@ pub fn show_timeline(
 
                     let active_find_id = find.active_item_id().map(ToOwned::to_owned);
 
-                    for block in blocks {
+                    for (idx, block) in blocks.iter().enumerate() {
+                        let prev = idx.checked_sub(1).and_then(|p| blocks.get(p));
+                        let top_pad = block_top_padding(prev, block);
                         match block {
                             TimelineBlock::StepGroup(steps) => {
                                 let group_key = steps[0].id.clone();
@@ -637,47 +800,24 @@ pub fn show_timeline(
                                     }
                                 }
                                 ui.key(("steps", &group_key), |ui| {
-                                    if let Some(a) =
-                                        render_step_group(ui, &group_key, &steps, drafts)
-                                    {
-                                        action = Some(a);
-                                    }
+                                    ui.column().w_fill().pt(top_pad).children(|ui| {
+                                        if let Some(a) =
+                                            render_step_group(ui, &group_key, steps, drafts)
+                                        {
+                                            action = Some(a);
+                                        }
+                                    });
                                 });
                             }
                             TimelineBlock::DelegatedCall(item) => {
                                 ui.key(("delegated", &item.id), |ui| {
-                                    if let Some(a) =
-                                        render_delegated_call(ui, item, threads, agents, drafts)
-                                    {
-                                        action = Some(a);
-                                    }
-                                });
-                            }
-                            TimelineBlock::AgentTurn { message, turn_end } => {
-                                let is_active_match =
-                                    active_find_id.as_deref() == Some(message.id.as_str());
-                                let is_any_match = find.matches_item(&message.id);
-                                ui.key(&message.id, |ui| {
-                                    if is_active_match || is_any_match {
-                                        let tint = if is_active_match {
-                                            theme.accent.alpha(0.10)
-                                        } else {
-                                            theme.accent.alpha(0.04)
-                                        };
-                                        ui.column().w_fill().p(8).bg(tint).rounded(10).children(
-                                            |ui| {
-                                                if let Some(a) =
-                                                    render_agent_turn(ui, message, turn_end, &caps)
-                                                {
-                                                    action = Some(a);
-                                                }
-                                            },
-                                        );
-                                    } else if let Some(a) =
-                                        render_agent_turn(ui, message, turn_end, &caps)
-                                    {
-                                        action = Some(a);
-                                    }
+                                    ui.column().w_fill().pt(top_pad).children(|ui| {
+                                        if let Some(a) =
+                                            render_delegated_call(ui, item, threads, agents, drafts)
+                                        {
+                                            action = Some(a);
+                                        }
+                                    });
                                 });
                             }
                             TimelineBlock::Single(item) => {
@@ -685,26 +825,31 @@ pub fn show_timeline(
                                     active_find_id.as_deref() == Some(item.id.as_str());
                                 let is_any_match = find.matches_item(&item.id);
                                 ui.key(&item.id, |ui| {
-                                    if is_active_match || is_any_match {
-                                        let tint = if is_active_match {
-                                            theme.accent.alpha(0.10)
-                                        } else {
-                                            theme.accent.alpha(0.04)
-                                        };
-                                        ui.column().w_fill().p(6).bg(tint).rounded(10).children(
-                                            |ui| {
-                                                if let Some(a) =
-                                                    render_single_item(ui, item, &caps, drafts)
-                                                {
-                                                    action = Some(a);
-                                                }
-                                            },
-                                        );
-                                    } else if let Some(a) =
-                                        render_single_item(ui, item, &caps, drafts)
-                                    {
-                                        action = Some(a);
-                                    }
+                                    ui.column().w_fill().pt(top_pad).children(|ui| {
+                                        if is_active_match || is_any_match {
+                                            let tint = if is_active_match {
+                                                theme.accent.alpha(0.10)
+                                            } else {
+                                                theme.accent.alpha(0.04)
+                                            };
+                                            ui.column()
+                                                .w_fill()
+                                                .p(6)
+                                                .bg(tint)
+                                                .rounded(10)
+                                                .children(|ui| {
+                                                    if let Some(a) =
+                                                        render_single_item(ui, item, &caps, drafts)
+                                                    {
+                                                        action = Some(a);
+                                                    }
+                                                });
+                                        } else if let Some(a) =
+                                            render_single_item(ui, item, &caps, drafts)
+                                        {
+                                            action = Some(a);
+                                        }
+                                    });
                                 });
                             }
                         }
@@ -1087,6 +1232,11 @@ fn render_step_group(
                                         }
                                     });
                             }
+                            ItemKind::Request(req) => {
+                                if let Some(a) = render_request(ui, req, drafts) {
+                                    action = Some(a);
+                                }
+                            }
                             _ => {}
                         });
                     }
@@ -1255,30 +1405,64 @@ fn render_delegated_call(
     action
 }
 
-fn render_agent_turn(
+fn render_turn_end(
     ui: &mut Ui<'_>,
-    message: &Item,
-    turn_end: Option<&Item>,
+    item: &Item,
+    stop_reason: StopReason,
+    usage: Option<&TokenUsage>,
+    duration_ms: Option<u64>,
     caps: &TurnCapabilities<'_>,
 ) -> Option<TimelineAction> {
     let mut action = None;
-    let ItemKind::AgentMessage { text, streaming } = &message.kind else {
-        return None;
+    let theme = ui.theme();
+    let answer_text = caps.answers.ends.get(item.id.as_str()).map(String::as_str);
+    let has_copy = answer_text.is_some_and(|s| !s.trim().is_empty());
+    let fork_info = caps.fork_for(item);
+
+    let stop_label = match stop_reason {
+        StopReason::EndTurn => None,
+        StopReason::Cancelled => Some((t!("timeline-cancelled").to_string(), theme.warning)),
+        StopReason::MaxTokens => Some(("Max tokens".to_owned(), theme.warning)),
+        StopReason::Refusal => Some(("Refused".to_owned(), theme.warning)),
+        StopReason::Error => Some((t!("status-error").to_string(), theme.danger)),
     };
+    let duration = duration_ms.map(format_duration);
+    let tokens = usage
+        .filter(|u| u.input.is_some() || u.output.is_some())
+        .map(|u| {
+            let input_str = format_tokens(u.input.unwrap_or(0));
+            let output_str = format_tokens(u.output.unwrap_or(0));
+            t!(
+                "item-turn-tokens",
+                input = input_str.as_str(),
+                output = output_str.as_str()
+            )
+            .to_string()
+        });
 
-    ui.column().w_fill().gap(8).children(|ui| {
-        render_markdown(ui, text);
+    if stop_label.is_none()
+        && duration.is_none()
+        && tokens.is_none()
+        && !has_copy
+        && fork_info.is_none()
+    {
+        return None;
+    }
 
-        if *streaming {
-            ui.row().gap(6).items_center().children(|ui| {
-                ui.spinner().size(12);
-                ui.text(t!("status-streaming")).text_sm().muted();
-            });
-        } else {
-            // Subtle muted action row matching Verre desktop: [Copy] [Fork] 15s
-            ui.row().w_fill().gap(4).items_center().children(|ui| {
-                if !text.trim().is_empty()
-                    && ui
+    // Matches Verre's `<TurnEnd />` footer: [stopLabel] [Copy] [Fork] [duration / tokens]
+    ui.row()
+        .w_fill()
+        .px(2)
+        .pt(2)
+        .gap(6)
+        .items_center()
+        .children(|ui| {
+            if let Some((label, color)) = stop_label {
+                ui.text(label).text_sm().font_medium().text_color(color);
+            }
+            if has_copy {
+                if let Some(text) = answer_text {
+                    if ui
                         .button(t!("action-copy"))
                         .icon(IconName::Copy)
                         .icon_only()
@@ -1286,55 +1470,36 @@ fn render_agent_turn(
                         .small()
                         .ghost()
                         .clicked()
+                    {
+                        ui.copy_text(text);
+                        ui.toast(t!("timeline-copied-response"));
+                    }
+                }
+            }
+            if let Some((turn_id, label)) = fork_info {
+                if ui
+                    .button(&label)
+                    .icon(IconName::GitFork)
+                    .icon_only()
+                    .tooltip(&label)
+                    .small()
+                    .ghost()
+                    .clicked()
                 {
-                    ui.copy_text(text);
-                    ui.toast(t!("timeline-copied-response"));
+                    action = Some(TimelineAction::ForkThread { turn_id });
                 }
-
-                if let Some(end_item) = turn_end {
-                    if let Some((turn_id, label)) = caps.fork_for(end_item) {
-                        if ui
-                            .button(&label)
-                            .icon(IconName::GitFork)
-                            .icon_only()
-                            .tooltip(&label)
-                            .small()
-                            .ghost()
-                            .clicked()
-                        {
-                            action = Some(TimelineAction::ForkThread { turn_id });
-                        }
-                    }
+            }
+            match (duration, tokens) {
+                (Some(dur), Some(tok)) => {
+                    let resp = ui.text(dur).text_sm().muted().ml(2).response();
+                    ui.tooltip_with(&resp, tok).side(Side::Top);
                 }
-
-                if let Some(Item {
-                    kind:
-                        ItemKind::TurnEnd {
-                            stop_reason,
-                            duration_ms,
-                            ..
-                        },
-                    ..
-                }) = turn_end
-                {
-                    let mut meta = Vec::new();
-                    match stop_reason {
-                        StopReason::EndTurn => {}
-                        StopReason::Cancelled => meta.push(t!("timeline-cancelled").to_string()),
-                        StopReason::MaxTokens => meta.push("Max tokens".into()),
-                        StopReason::Refusal => meta.push("Refused".into()),
-                        StopReason::Error => meta.push(t!("status-error").to_string()),
-                    }
-                    if let Some(ms) = duration_ms {
-                        meta.push(format_duration(*ms));
-                    }
-                    if !meta.is_empty() {
-                        ui.text(meta.join(" · ")).text_sm().muted().ml(4);
-                    }
+                (Some(meta), None) | (None, Some(meta)) => {
+                    ui.text(meta).text_sm().muted().ml(2);
                 }
-            });
-        }
-    });
+                (None, None) => {}
+            }
+        });
 
     action
 }
@@ -1350,6 +1515,41 @@ fn render_single_item(
     let mut action = None;
 
     match &item.kind {
+        ItemKind::AgentMessage { text, streaming } => {
+            ui.column().w_fill().gap(6).children(|ui| {
+                render_markdown(ui, text);
+
+                if *streaming {
+                    ui.row().gap(6).items_center().children(|ui| {
+                        ui.spinner().size(12);
+                        ui.text(t!("status-streaming")).text_sm().muted();
+                    });
+                } else if let Some(fallback_text) = caps.answers.fallbacks.get(item.id.as_str()) {
+                    // Copy-only AnswerFooter for turns whose native history recorded no TurnEnd
+                    ui.row()
+                        .w_fill()
+                        .px(2)
+                        .pt(2)
+                        .gap(4)
+                        .items_center()
+                        .children(|ui| {
+                            if ui
+                                .button(t!("action-copy"))
+                                .icon(IconName::Copy)
+                                .icon_only()
+                                .tooltip(t!("action-copy"))
+                                .small()
+                                .ghost()
+                                .clicked()
+                            {
+                                ui.copy_text(fallback_text);
+                                ui.toast(t!("timeline-copied-response"));
+                            }
+                        });
+                }
+            });
+        }
+
         ItemKind::UserMessage { content } => {
             // Right-aligned soft sky-blue pill + calm action bar matching Verre desktop
             let plain_text: String = content
@@ -1529,45 +1729,13 @@ fn render_single_item(
 
         ItemKind::TurnEnd {
             stop_reason,
+            usage,
             duration_ms,
-            ..
         } => {
-            let mut parts = Vec::new();
-            match stop_reason {
-                StopReason::EndTurn => {}
-                StopReason::Cancelled => parts.push(t!("timeline-cancelled").to_string()),
-                StopReason::MaxTokens => parts.push("Max tokens".into()),
-                StopReason::Refusal => parts.push("Refused".into()),
-                StopReason::Error => parts.push(t!("status-error").to_string()),
-            }
-            if let Some(ms) = duration_ms {
-                parts.push(format_duration(*ms));
-            }
-            let fork_info = caps.fork_for(item);
-            if !parts.is_empty() || fork_info.is_some() {
-                ui.row()
-                    .w_fill()
-                    .py(2)
-                    .gap(4)
-                    .items_center()
-                    .children(|ui| {
-                        if let Some((turn_id, label)) = fork_info {
-                            if ui
-                                .button(&label)
-                                .icon(IconName::GitFork)
-                                .icon_only()
-                                .tooltip(&label)
-                                .small()
-                                .ghost()
-                                .clicked()
-                            {
-                                action = Some(TimelineAction::ForkThread { turn_id });
-                            }
-                        }
-                        if !parts.is_empty() {
-                            ui.text(parts.join(" · ")).text_sm().muted();
-                        }
-                    });
+            if let Some(a) =
+                render_turn_end(ui, item, *stop_reason, usage.as_ref(), *duration_ms, caps)
+            {
+                action = Some(a);
             }
         }
 

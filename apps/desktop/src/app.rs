@@ -8,7 +8,7 @@ use cpui_desktop::{SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 use cpui_notify::{Notification, Notifications};
 use verre_client::{AlertKind, ConnectionState, ThreadTimeline};
 use verre_proto::{
-    rpc::{AppInfo, RewindFilesResult, SearchHit},
+    rpc::{AppInfo, BadgeParams, BadgeTone, RewindFilesResult, SearchHit},
     AgentInfo, ConfigOption, ContentBlock, Project, RateLimit, SlashCommand, ThreadStatus,
     ThreadSummary,
 };
@@ -139,6 +139,8 @@ pub struct VerreRemoteApp {
 
     // Pending toasts & dialog triggers from async bridge events
     pending_toasts: Vec<(bool, String)>,
+    unread_completed: HashSet<String>,
+    last_badge: BadgeParams,
     pending_open_hosts_dialog: bool,
     pending_close_hosts_dialog: bool,
     pending_open_folder_browser: bool,
@@ -200,6 +202,8 @@ impl VerreRemoteApp {
             renaming_thread_id: None,
             rename_draft: String::new(),
             pending_toasts: Vec::new(),
+            unread_completed: HashSet::new(),
+            last_badge: BadgeParams::default(),
             pending_open_hosts_dialog: false,
             pending_close_hosts_dialog: false,
             pending_open_folder_browser: false,
@@ -255,6 +259,8 @@ impl VerreRemoteApp {
         self.pending_delete = None;
         self.pending_export_markdown = None;
         self.thread_find = ThreadFindState::default();
+        self.unread_completed.clear();
+        self.last_badge = BadgeParams::default();
     }
 
     fn drain_bridge(&mut self) {
@@ -292,6 +298,13 @@ impl VerreRemoteApp {
                         self.agents = agents;
                         self.projects = projects;
                         self.threads = threads;
+                        for th in &self.threads {
+                            if let Some(tl) = self.timelines.get_mut(&th.id) {
+                                tl.thread = th.clone();
+                            }
+                        }
+                        self.unread_completed
+                            .retain(|id| self.threads.iter().any(|t| t.id == *id && !t.archived));
                         let prev_agent = self.new_thread.agent_id.clone();
                         self.ensure_new_thread_defaults();
                         let now_selected_installed = self
@@ -330,7 +343,8 @@ impl VerreRemoteApp {
                             if self.active_thread_id.as_deref() != Some(tid.as_str()) {
                                 self.timeline_scroll.reset_for_thread(&tid);
                             }
-                            self.active_thread_id = Some(tid);
+                            self.active_thread_id = Some(tid.clone());
+                            self.unread_completed.remove(&tid);
                             self.creating_new_thread = false;
                             if let Some(cwd) = cwd {
                                 if self
@@ -461,6 +475,7 @@ impl VerreRemoteApp {
                             self.creating_new_thread = false;
                             self.active_thread_id = Some(forked.id.clone());
                             self.composer.recovery = None;
+                            let is_branch_edit = draft.is_some();
                             if let Some(blocks) = draft {
                                 if !self.composer.restore_from_blocks(&blocks) {
                                     self.pending_toasts.push((
@@ -468,7 +483,11 @@ impl VerreRemoteApp {
                                         t!("history-images-not-restored").to_string(),
                                     ));
                                 }
+                            } else {
+                                self.pending_toasts
+                                    .push((false, t!("thread-forked").to_string()));
                             }
+                            let _ = is_branch_edit;
                             self.pending_edit = None;
                             self.pending_close_edit_dialog = true;
                             if !self.timelines.contains_key(&forked.id) {
@@ -775,6 +794,12 @@ impl VerreRemoteApp {
                     self.pending_toasts.push((tone_danger, message));
                 }
                 BridgeEvent::Alert { alert } => {
+                    if alert.kind == AlertKind::Completed
+                        && (self.window_minimized_or_hidden
+                            || self.active_thread_id.as_deref() != Some(alert.thread_id.as_str()))
+                    {
+                        self.unread_completed.insert(alert.thread_id.clone());
+                    }
                     if self.config_store.config.notifications_enabled {
                         let (title, body) = match alert.kind {
                             AlertKind::NeedsInput => (
@@ -2607,9 +2632,28 @@ impl App for VerreRemoteApp {
         if visible != self.last_visible {
             self.last_visible = visible;
             self.bridge.set_visible(visible);
+            if visible {
+                if let Some(tid) = self.active_thread_id.as_deref() {
+                    self.unread_completed.remove(tid);
+                }
+            }
         }
 
         self.drain_bridge();
+
+        let badge = compute_badge_state(&self.threads, &self.unread_completed);
+        if badge != self.last_badge {
+            self.last_badge = badge;
+            if let Some(tray) = &self.tray {
+                if badge.count == 0 {
+                    tray.set_tooltip("Verre Remote");
+                } else if badge.tone == BadgeTone::Input {
+                    tray.set_tooltip(&format!("Verre Remote ({} awaiting input)", badge.count));
+                } else {
+                    tray.set_tooltip(&format!("Verre Remote ({})", badge.count));
+                }
+            }
+        }
 
         if app.windows().is_empty() && !self.config_store.config.close_to_tray {
             self.bridge.disconnect();
@@ -2811,6 +2855,7 @@ impl App for VerreRemoteApp {
                 SidebarAction::SelectThread(tid) => {
                     self.creating_new_thread = false;
                     self.active_thread_id = Some(tid.clone());
+                    self.unread_completed.remove(&tid);
                     self.composer.recovery = None;
                     self.bridge.open_thread(tid);
                 }
@@ -2993,7 +3038,39 @@ pub fn main_window_options() -> Options {
     opts
 }
 
+/// Computes attention badge count and tone matching Verre v0.7.10's `computeBadgeState`.
+/// Threads awaiting user input always escalate the tone to `BadgeTone::Input`.
+pub fn compute_badge_state(
+    threads: &[ThreadSummary],
+    unread_completed: &HashSet<String>,
+) -> BadgeParams {
+    let mut counted: HashSet<&str> = HashSet::new();
+    let mut has_input = false;
+    for thread in threads {
+        if thread.parent.is_some() {
+            continue;
+        }
+        if thread.status == ThreadStatus::AwaitingInput {
+            counted.insert(thread.id.as_str());
+            has_input = true;
+        } else if !thread.archived && unread_completed.contains(&thread.id) {
+            counted.insert(thread.id.as_str());
+        }
+    }
+    BadgeParams {
+        count: counted.len() as u32,
+        tone: if has_input {
+            BadgeTone::Input
+        } else {
+            BadgeTone::Attention
+        },
+    }
+}
+
 fn tray_icon_bitmap() -> Bitmap {
+    if let Ok(bmp) = Bitmap::from_png(include_bytes!("../../../packaging/icons/32x32.png")) {
+        return bmp;
+    }
     const SIZE: usize = 24;
     let mut rgba = vec![0u8; SIZE * SIZE * 4];
     for y in 0..SIZE {

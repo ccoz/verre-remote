@@ -139,7 +139,9 @@ pub struct VerreRemoteApp {
 
     // Pending toasts & dialog triggers from async bridge events
     pending_toasts: Vec<(bool, String)>,
+    pending_clipboard: Option<(String, String)>,
     unread_completed: HashSet<String>,
+    attaching_threads: HashSet<String>,
     last_badge: BadgeParams,
     pending_open_hosts_dialog: bool,
     pending_close_hosts_dialog: bool,
@@ -202,7 +204,9 @@ impl VerreRemoteApp {
             renaming_thread_id: None,
             rename_draft: String::new(),
             pending_toasts: Vec::new(),
+            pending_clipboard: None,
             unread_completed: HashSet::new(),
+            attaching_threads: HashSet::new(),
             last_badge: BadgeParams::default(),
             pending_open_hosts_dialog: false,
             pending_close_hosts_dialog: false,
@@ -260,6 +264,8 @@ impl VerreRemoteApp {
         self.pending_export_markdown = None;
         self.thread_find = ThreadFindState::default();
         self.unread_completed.clear();
+        self.attaching_threads.clear();
+        self.pending_clipboard = None;
         self.last_badge = BadgeParams::default();
     }
 
@@ -326,8 +332,62 @@ impl VerreRemoteApp {
                     timeline,
                 } => {
                     if active_id.as_deref() == Some(host_id.as_str()) {
+                        self.drawer
+                            .prune_persisted_side_questions(&thread_id, &timeline.side_answers);
                         self.timelines.insert(thread_id, *timeline);
                     }
+                }
+                BridgeEvent::ThreadItemFinished { item_id, error } => {
+                    self.question_drafts.loading_tool_items.remove(&item_id);
+                    if let Some(err) = error {
+                        self.question_drafts.failed_tool_items.insert(item_id, err);
+                    } else {
+                        self.question_drafts.failed_tool_items.remove(&item_id);
+                    }
+                }
+                BridgeEvent::ThreadAttached { thread_id, result } => {
+                    self.attaching_threads.remove(&thread_id);
+                    match result {
+                        Ok(()) => {
+                            self.pending_toasts
+                                .push((false, t!("thread-session-resumed").to_string()));
+                        }
+                        Err(err) => {
+                            self.pending_toasts
+                                .push((true, format!("Could not resume session: {err}")));
+                        }
+                    }
+                }
+                BridgeEvent::QueuedRestored { thread_id, content } => {
+                    if self.active_thread_id.as_deref() == Some(thread_id.as_str())
+                        && !content.is_empty()
+                    {
+                        if self.composer.draft.trim().is_empty()
+                            && self.composer.images.is_empty()
+                            && self.composer.file_mentions.is_empty()
+                        {
+                            let _ = self.composer.restore_from_blocks(&content);
+                        } else {
+                            let extra: Vec<&str> = content
+                                .iter()
+                                .filter_map(|b| match b {
+                                    ContentBlock::Text { text } if !text.is_empty() => {
+                                        Some(text.as_str())
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            if !extra.is_empty() {
+                                if !self.composer.draft.is_empty() {
+                                    self.composer.draft.push('\n');
+                                }
+                                self.composer.draft.push_str(&extra.join("\n"));
+                            }
+                        }
+                    }
+                }
+                BridgeEvent::CopyToClipboard { text, toast } => {
+                    self.pending_clipboard = Some((text, toast));
                 }
                 BridgeEvent::ThreadOpened { host_id, result } => {
                     if active_id.as_deref() != Some(host_id.as_str()) {
@@ -374,12 +434,18 @@ impl VerreRemoteApp {
                 BridgeEvent::ThreadStarted {
                     host_id,
                     client_message_id,
+                    cancelled,
                     result,
                 } => {
                     if active_id.as_deref() != Some(host_id.as_str()) {
                         continue;
                     }
                     self.composer.sending = false;
+                    if self.composer.in_flight_message_id.as_deref()
+                        == Some(client_message_id.as_str())
+                    {
+                        self.composer.in_flight_message_id = None;
+                    }
                     match result {
                         Ok(summary) => {
                             self.composer.clear_after_send();
@@ -387,6 +453,9 @@ impl VerreRemoteApp {
                             let tid = summary.id.clone();
                             self.active_thread_id = Some(tid.clone());
                             self.bridge.open_thread(tid);
+                        }
+                        Err(_) if cancelled => {
+                            // User cancelled before the agent received the message; keep the draft.
                         }
                         Err(err) => {
                             let content = self.composer.build_content();
@@ -404,15 +473,24 @@ impl VerreRemoteApp {
                     host_id,
                     thread_id,
                     client_message_id,
+                    cancelled,
                     result,
                 } => {
                     if active_id.as_deref() != Some(host_id.as_str()) {
                         continue;
                     }
                     self.composer.sending = false;
+                    if self.composer.in_flight_message_id.as_deref()
+                        == Some(client_message_id.as_str())
+                    {
+                        self.composer.in_flight_message_id = None;
+                    }
                     match result {
                         Ok(()) => {
                             self.composer.clear_after_send();
+                        }
+                        Err(_) if cancelled => {
+                            // User cancelled before the agent received the message; keep the draft.
                         }
                         Err(err) => {
                             if self.active_thread_id.as_deref() == Some(thread_id.as_str()) {
@@ -686,8 +764,7 @@ impl VerreRemoteApp {
                     self.composer.agent_mentions = targets;
                 }
                 BridgeEvent::GitStatusLoaded { cwd, result } => {
-                    self.drawer.git_cwd = Some(cwd);
-                    self.drawer.git_status = Some(result);
+                    self.drawer.apply_git_status(cwd, result);
                 }
                 BridgeEvent::GitDiffLoaded { path, result } => {
                     if self.drawer.selected_diff_path.as_deref() == Some(path.as_str()) {
@@ -907,6 +984,16 @@ impl VerreRemoteApp {
                 .iter()
                 .find(|a| a.id == summary.agent_id)
                 .is_some_and(|a| a.capabilities.side_question)
+    }
+
+    fn active_thread_side_question_history(&self) -> bool {
+        let Some(summary) = self.active_thread_summary() else {
+            return false;
+        };
+        self.agents
+            .iter()
+            .find(|a| a.id == summary.agent_id)
+            .is_some_and(|a| a.capabilities.side_question_history)
     }
 
     fn open_drawer_tab(&mut self, tab: DrawerTab) {
@@ -1228,6 +1315,29 @@ impl VerreRemoteApp {
                                 self.renaming_thread_id = Some(thread.id.clone());
                                 self.rename_draft = thread.title.clone();
                             }
+                            if !thread.archived {
+                                let is_unread = self.unread_completed.contains(&thread.id);
+                                let unread_label = if is_unread {
+                                    t!("thread-mark-read")
+                                } else {
+                                    t!("thread-mark-unread")
+                                };
+                                if ui
+                                    .menu_item(unread_label)
+                                    .icon(if is_unread {
+                                        IconName::Check
+                                    } else {
+                                        IconName::Circle
+                                    })
+                                    .clicked()
+                                {
+                                    if is_unread {
+                                        self.unread_completed.remove(&thread.id);
+                                    } else {
+                                        self.unread_completed.insert(thread.id.clone());
+                                    }
+                                }
+                            }
                             let pin_label = if thread.pinned {
                                 t!("header-unpin")
                             } else {
@@ -1389,13 +1499,30 @@ impl VerreRemoteApp {
                                 ui.copy_text(&thread.native_id);
                                 ui.toast(t!("thread-copied-id"));
                             }
-                            if thread.live
-                                && ui
+                            if thread.live {
+                                if ui
                                     .menu_item(t!("header-release"))
                                     .icon(IconName::Power)
                                     .clicked()
-                            {
-                                self.bridge.detach_thread(thread.id.clone(), false);
+                                {
+                                    self.bridge.detach_thread(thread.id.clone(), false);
+                                }
+                            } else if thread.resumable && !thread.archived {
+                                let attaching = self.attaching_threads.contains(&thread.id);
+                                let label = if attaching {
+                                    t!("thread-resuming-session")
+                                } else {
+                                    t!("thread-resume-session")
+                                };
+                                if ui
+                                    .menu_item(label)
+                                    .icon(IconName::Play)
+                                    .disabled(attaching)
+                                    .clicked()
+                                {
+                                    self.attaching_threads.insert(thread.id.clone());
+                                    self.bridge.attach_thread(thread.id.clone());
+                                }
                             }
                             if let Some(fail_id) = thread.unseen_failure_id.clone() {
                                 if ui
@@ -1467,6 +1594,12 @@ impl VerreRemoteApp {
                     let cwd = self.current_cwd();
                     let tid = self.active_thread_id.clone();
                     let can_side = self.active_thread_can_side_question();
+                    let side_history = self.active_thread_side_question_history();
+                    let persisted_side = tid
+                        .as_deref()
+                        .and_then(|id| self.timelines.get(id))
+                        .map(|tl| tl.side_answers.clone())
+                        .unwrap_or_default();
                     ui.resizable(drawer_width)
                         .size_second()
                         .min(300)
@@ -1482,6 +1615,8 @@ impl VerreRemoteApp {
                                 cwd.as_deref(),
                                 tid.as_deref(),
                                 can_side,
+                                side_history,
+                                &persisted_side,
                             );
                         });
                 } else {
@@ -1587,6 +1722,9 @@ impl VerreRemoteApp {
                                     self.timeline_scroll.mark_loading_older();
                                     self.bridge.load_older_items(tid.clone());
                                 }
+                                TimelineAction::LoadToolItem { item_id } => {
+                                    self.bridge.fetch_thread_item(tid.clone(), item_id);
+                                }
                                 TimelineAction::Respond {
                                     request_id,
                                     resolution,
@@ -1683,6 +1821,7 @@ impl VerreRemoteApp {
                                 description: Some(t!("side-command").to_string()),
                                 input_hint: None,
                                 native: Some(false),
+                                leaves_thread: None,
                             });
                             commands_with_btw = cmds;
                             &commands_with_btw
@@ -1899,7 +2038,7 @@ impl VerreRemoteApp {
                 ComposerAction::Send => {
                     let content = self.composer.build_content();
                     self.composer.sending = true;
-                    self.bridge.start_thread(
+                    let msg_id = self.bridge.start_thread(
                         self.new_thread.agent_id.clone(),
                         self.new_thread.cwd.clone(),
                         content,
@@ -1907,11 +2046,17 @@ impl VerreRemoteApp {
                         None,
                         false,
                     );
+                    self.composer.in_flight_message_id = Some(msg_id);
+                }
+                ComposerAction::CancelSend => {
+                    if let Some(msg_id) = self.composer.in_flight_message_id.clone() {
+                        self.bridge.cancel_send(msg_id);
+                    }
                 }
                 ComposerAction::RecoverSend => {
                     if let Some(rec) = self.composer.recovery.clone() {
                         self.composer.sending = true;
-                        self.bridge.start_thread(
+                        let msg_id = self.bridge.start_thread(
                             self.new_thread.agent_id.clone(),
                             self.new_thread.cwd.clone(),
                             rec.content,
@@ -1919,13 +2064,14 @@ impl VerreRemoteApp {
                             Some(rec.client_message_id),
                             true,
                         );
+                        self.composer.in_flight_message_id = Some(msg_id);
                     }
                 }
                 ComposerAction::SendAnyway => {
                     self.composer.recovery = None;
                     let content = self.composer.build_content();
                     self.composer.sending = true;
-                    self.bridge.start_thread(
+                    let msg_id = self.bridge.start_thread(
                         self.new_thread.agent_id.clone(),
                         self.new_thread.cwd.clone(),
                         content,
@@ -1933,6 +2079,7 @@ impl VerreRemoteApp {
                         None,
                         false,
                     );
+                    self.composer.in_flight_message_id = Some(msg_id);
                 }
                 ComposerAction::DismissRecovery => {
                     self.composer.recovery = None;
@@ -2011,11 +2158,19 @@ impl VerreRemoteApp {
                 }
                 self.composer.sending = true;
                 self.timeline_scroll.request_scroll_to_end();
-                self.bridge
+                let msg_id = self
+                    .bridge
                     .send_message(tid.to_owned(), content, None, false);
+                self.composer.in_flight_message_id = Some(msg_id);
+            }
+            ComposerAction::CancelSend => {
+                if let Some(msg_id) = self.composer.in_flight_message_id.clone() {
+                    self.bridge.cancel_send(msg_id);
+                }
             }
             ComposerAction::Interrupt => {
-                self.bridge.interrupt_thread(tid.to_owned());
+                let queued_ids: Vec<String> = timeline.queue.iter().map(|q| q.id.clone()).collect();
+                self.bridge.interrupt_thread(tid.to_owned(), queued_ids);
             }
             ComposerAction::CancelQueued(qid) => {
                 self.bridge.cancel_queued(tid.to_owned(), qid);
@@ -2023,20 +2178,23 @@ impl VerreRemoteApp {
             ComposerAction::RecoverSend => {
                 if let Some(rec) = self.composer.recovery.clone() {
                     self.composer.sending = true;
-                    self.bridge.send_message(
+                    let msg_id = self.bridge.send_message(
                         tid.to_owned(),
                         rec.content,
                         Some(rec.client_message_id),
                         true,
                     );
+                    self.composer.in_flight_message_id = Some(msg_id);
                 }
             }
             ComposerAction::SendAnyway => {
                 self.composer.recovery = None;
                 let content = self.composer.build_content();
                 self.composer.sending = true;
-                self.bridge
+                let msg_id = self
+                    .bridge
                     .send_message(tid.to_owned(), content, None, false);
+                self.composer.in_flight_message_id = Some(msg_id);
             }
             ComposerAction::DismissRecovery => {
                 self.composer.recovery = None;
@@ -2136,6 +2294,10 @@ impl VerreRemoteApp {
             }
             DrawerAction::ClearSideQuestions(thread_id) => {
                 self.drawer.clear_side_questions(&thread_id);
+                if let Some(tl) = self.timelines.get_mut(&thread_id) {
+                    tl.side_answers.clear();
+                }
+                self.bridge.clear_side_answers(thread_id);
             }
         }
     }
@@ -2769,6 +2931,11 @@ impl App for VerreRemoteApp {
             }
         }
 
+        if let Some((text, toast)) = self.pending_clipboard.take() {
+            ui.copy_text(&text);
+            ui.toast(toast);
+        }
+
         for (danger, msg) in std::mem::take(&mut self.pending_toasts) {
             if danger {
                 ui.toast(msg).danger();
@@ -2810,6 +2977,8 @@ impl App for VerreRemoteApp {
                             quick_chat_dirs: &quick_dirs,
                             collapsed_projects: &self.collapsed_projects,
                             threads: &self.threads,
+                            unread_threads: &self.unread_completed,
+                            attaching_threads: &self.attaching_threads,
                             active_thread_id: self.active_thread_id.as_deref(),
                             search_open: &mut self.search_open,
                             search_query: &mut self.search_query,
@@ -2879,6 +3048,42 @@ impl App for VerreRemoteApp {
                 }
                 SidebarAction::ToggleArchiveThread(tid, archived) => {
                     self.bridge.update_thread(tid, None, Some(archived), None);
+                }
+                SidebarAction::ToggleUnreadThread(tid, unread) => {
+                    if unread {
+                        self.unread_completed.insert(tid);
+                    } else {
+                        self.unread_completed.remove(&tid);
+                    }
+                }
+                SidebarAction::AttachThread(tid) => {
+                    self.attaching_threads.insert(tid.clone());
+                    self.bridge.attach_thread(tid);
+                }
+                SidebarAction::CopyThreadMarkdown(tid) => {
+                    let agent_name = self
+                        .threads
+                        .iter()
+                        .find(|t| t.id == tid)
+                        .and_then(|t| {
+                            self.agents
+                                .iter()
+                                .find(|a| a.id == t.agent_id)
+                                .map(|a| a.name.clone())
+                                .or_else(|| Some(t.agent_id.clone()))
+                        })
+                        .unwrap_or_else(|| "Agent".to_owned());
+                    if let Some(tl) = self.timelines.get(&tid) {
+                        let md = format_thread_as_markdown(tl, &agent_name);
+                        ui.copy_text(&md);
+                        ui.toast(t!("thread-copied-markdown"));
+                    } else {
+                        self.bridge.copy_thread_markdown(
+                            tid,
+                            agent_name,
+                            t!("thread-copied-markdown").to_string(),
+                        );
+                    }
                 }
                 SidebarAction::DeleteThread(thread) => {
                     self.open_delete_thread_dialog(*thread);
@@ -3050,7 +3255,7 @@ pub fn compute_badge_state(
         if thread.parent.is_some() {
             continue;
         }
-        if thread.status == ThreadStatus::AwaitingInput {
+        if thread.status == ThreadStatus::AwaitingInput || thread.open_question {
             counted.insert(thread.id.as_str());
             has_input = true;
         } else if !thread.archived && unread_completed.contains(&thread.id) {

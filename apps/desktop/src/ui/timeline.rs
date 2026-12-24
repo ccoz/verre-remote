@@ -3,19 +3,21 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use cpui::{t, IconName, Key, ScrollMetrics, Side, Ui};
 use verre_client::ThreadTimeline;
 use verre_proto::{
-    rpc::ThreadFindMatch, AgentInfo, ContentBlock, InteractionRequest, Item, ItemKind, NoticeLevel,
-    PermissionOptionKind, PlanStatus, RequestBody, RequestResolution, StopReason, ThreadStatus,
-    ThreadSummary, TokenUsage, ToolCall, ToolContent, ToolKind, ToolStatus,
+    rpc::ThreadFindMatch, AgentInfo, ConfigCategory, ConfigOption, ContentBlock,
+    InteractionRequest, Item, ItemKind, NoticeLevel, PermissionOptionKind, PlanStatus, RequestBody,
+    RequestResolution, StopReason, ThreadStatus, ThreadSummary, TokenUsage, ToolCall, ToolContent,
+    ToolKind, ToolStatus, TurnRun,
 };
 
 use crate::{
-    markdown::{render_markdown, render_unified_diff},
+    hosts::now_ms,
+    markdown::{classify_unified_diff_lines, render_markdown, render_unified_diff, DiffLineKind},
     theme::semantics,
     ui::{
         composer::format_tokens,
         draw_agent_badge, draw_brain_icon, format_clock_time, format_duration,
         history_edit::{is_native_fork_turn_id, resolve_message_edit_actions, MessageEditAction},
-        subagent::{subagent_activity, subagent_items},
+        subagent::{omitted_body, subagent_activity, subagent_items},
     },
 };
 
@@ -29,6 +31,10 @@ pub struct QuestionDrafts {
     pub expanded_steps: HashSet<String>,
     /// Tracks which tool calls have their raw input/output JSON panel expanded (`item_id`).
     pub expanded_raw_io: HashSet<String>,
+    /// Tracks which omitted tool call items are currently being fetched via `threads.item`.
+    pub loading_tool_items: HashSet<String>,
+    /// Tracks load errors for omitted tool call items so the user can retry.
+    pub failed_tool_items: HashMap<String, String>,
 }
 
 /// Manages in-thread find state (`Ctrl+F` / `threads.find`).
@@ -188,6 +194,9 @@ pub fn anchored_offset_after_prepend(
 
 pub enum TimelineAction {
     LoadOlder,
+    LoadToolItem {
+        item_id: String,
+    },
     Respond {
         request_id: String,
         resolution: RequestResolution,
@@ -208,6 +217,52 @@ pub enum TimelineAction {
     FindQuery(String),
 }
 
+/// Per-turn timing and model/effort change tracking (1:1 port of Verre's `turnMeta.ts`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnMeta {
+    pub started_at: Option<i64>,
+    pub changed: bool,
+}
+
+pub fn compute_turn_meta(items: &[Item]) -> HashMap<String, TurnMeta> {
+    let mut meta = HashMap::new();
+    let mut started_at: Option<i64> = None;
+    let mut prev_model: Option<&str> = None;
+    let mut prev_effort: Option<&str> = None;
+    for item in items {
+        if matches!(item.kind, ItemKind::UserMessage { .. }) {
+            started_at = started_at.or(item.ts);
+        }
+        let ItemKind::TurnEnd {
+            duration_ms, run, ..
+        } = &item.kind
+        else {
+            continue;
+        };
+        let differs = |now: Option<&str>, before: Option<&str>| matches!((now, before), (Some(n), Some(b)) if !n.is_empty() && !b.is_empty() && n != b);
+        let fallback_start = item
+            .ts
+            .zip(*duration_ms)
+            .map(|(ts, dur)| ts.saturating_sub(dur as i64));
+        meta.insert(
+            item.id.clone(),
+            TurnMeta {
+                started_at: started_at.or(fallback_start),
+                changed: differs(run.model.as_deref(), prev_model)
+                    || differs(run.effort.as_deref(), prev_effort),
+            },
+        );
+        if let Some(m) = run.model.as_deref() {
+            prev_model = Some(m);
+        }
+        if let Some(e) = run.effort.as_deref() {
+            prev_effort = Some(e);
+        }
+        started_at = None;
+    }
+    meta
+}
+
 struct TurnCapabilities<'a> {
     can_fork_at_turn: bool,
     can_fork_whole: bool,
@@ -216,6 +271,8 @@ struct TurnCapabilities<'a> {
     last_user_message_id: Option<&'a str>,
     edit_actions: HashMap<String, MessageEditAction>,
     answers: TurnAnswers<'a>,
+    turn_meta: HashMap<String, TurnMeta>,
+    options: &'a [ConfigOption],
 }
 
 impl TurnCapabilities<'_> {
@@ -732,6 +789,8 @@ pub fn show_timeline(
         last_user_message_id,
         edit_actions,
         answers,
+        turn_meta: compute_turn_meta(&timeline.items),
+        options: &timeline.options,
     };
 
     let scroll_resp = ui.key(("timeline-scroll", &timeline.thread.id), |ui| {
@@ -1005,36 +1064,92 @@ pub fn show_timeline(
     action
 }
 
-fn tool_diff_counts(content: &[ToolContent]) -> (usize, usize) {
+pub fn tool_diff_counts(content: &[ToolContent]) -> (usize, usize) {
     let mut additions = 0usize;
     let mut deletions = 0usize;
     for block in content {
-        if let ToolContent::Diff {
-            unified,
-            old_text,
-            new_text,
-            ..
-        } = block
-        {
-            if let Some(diff) = unified {
-                for line in diff.lines() {
-                    if line.starts_with('+') && !line.starts_with("+++") {
-                        additions += 1;
-                    } else if line.starts_with('-') && !line.starts_with("---") {
-                        deletions += 1;
+        match block {
+            ToolContent::Diff {
+                unified,
+                old_text,
+                new_text,
+                ..
+            } => {
+                if let Some(diff) = unified {
+                    for (kind, _) in classify_unified_diff_lines(diff) {
+                        match kind {
+                            DiffLineKind::Add => additions += 1,
+                            DiffLineKind::Del => deletions += 1,
+                            _ => {}
+                        }
+                    }
+                } else {
+                    if let Some(old) = old_text {
+                        deletions += old.lines().count();
+                    }
+                    if let Some(new) = new_text {
+                        additions += new.lines().count();
                     }
                 }
-            } else {
-                if let Some(old) = old_text {
-                    deletions += old.lines().count();
-                }
-                if let Some(new) = new_text {
-                    additions += new.lines().count();
+            }
+            ToolContent::Omitted { files, .. } => {
+                for f in files {
+                    additions += f.additions as usize;
+                    deletions += f.deletions as usize;
                 }
             }
+            _ => {}
         }
     }
     (additions, deletions)
+}
+
+fn tool_exit_code(call: &ToolCall) -> Option<i32> {
+    if let Some(omitted) = omitted_body(call) {
+        return omitted.exit_code;
+    }
+    call.content.iter().find_map(|block| match block {
+        ToolContent::Terminal { exit_code, .. } => *exit_code,
+        _ => None,
+    })
+}
+
+fn format_tool_title(call: &ToolCall) -> String {
+    let base = if !call.title.trim().is_empty() {
+        call.title.trim()
+    } else {
+        call.name.as_deref().unwrap_or("Tool call")
+    };
+    if call.kind == ToolKind::Edit
+        && !base.contains('.')
+        && !base.contains('/')
+        && !base.contains('\\')
+    {
+        let paths: Vec<&str> = call
+            .content
+            .iter()
+            .flat_map(|block| match block {
+                ToolContent::Diff { path, .. } => vec![path.as_str()],
+                ToolContent::Omitted { files, .. } => {
+                    files.iter().map(|f| f.path.as_str()).collect()
+                }
+                _ => Vec::new(),
+            })
+            .collect();
+        if !paths.is_empty() {
+            let names: Vec<&str> = paths
+                .iter()
+                .map(|p| p.rsplit(['/', '\\']).next().unwrap_or(p))
+                .collect();
+            let head = names.iter().take(3).copied().collect::<Vec<_>>().join(", ");
+            return if names.len() > 3 {
+                format!("{base} · {head} +{}", names.len() - 3)
+            } else {
+                format!("{base} · {head}")
+            };
+        }
+    }
+    base.to_owned()
 }
 
 fn first_line_preview(text: &str) -> String {
@@ -1405,12 +1520,37 @@ fn render_delegated_call(
     action
 }
 
+fn choice_label_for(options: &[ConfigOption], category: ConfigCategory, value: &str) -> String {
+    options
+        .iter()
+        .find(|o| o.category == category)
+        .and_then(|o| o.choices.iter().find(|c| c.value == value))
+        .map(|c| c.name.clone())
+        .unwrap_or_else(|| value.to_owned())
+}
+
+fn format_turn_run_summary(run: &TurnRun, options: &[ConfigOption]) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(model) = run.model.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(choice_label_for(options, ConfigCategory::Model, model));
+    }
+    if let Some(effort) = run.effort.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(choice_label_for(
+            options,
+            ConfigCategory::ThoughtLevel,
+            effort,
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 fn render_turn_end(
     ui: &mut Ui<'_>,
     item: &Item,
     stop_reason: StopReason,
     usage: Option<&TokenUsage>,
     duration_ms: Option<u64>,
+    run: &TurnRun,
     caps: &TurnCapabilities<'_>,
 ) -> Option<TimelineAction> {
     let mut action = None;
@@ -1439,17 +1579,42 @@ fn render_turn_end(
             )
             .to_string()
         });
+    let meta = caps.turn_meta.get(&item.id);
+    let run_summary = format_turn_run_summary(run, caps.options);
+    let changed_run = meta
+        .is_some_and(|m| m.changed)
+        .then(|| run_summary.clone())
+        .flatten();
+
+    // Rich hover tooltip matching Verre d8a8d48: model, effort, startedAt, thinking time, tokens.
+    let mut tooltip_lines: Vec<String> = Vec::new();
+    if let Some(summary) = &run_summary {
+        tooltip_lines.push(summary.clone());
+    }
+    if let Some(started_at) = meta.and_then(|m| m.started_at) {
+        let clock = format_clock_time(started_at);
+        tooltip_lines.push(t!("item-turn-started", time = clock.as_str()).to_string());
+    }
+    if let Some(thinking_ms) = run.thinking_ms.filter(|&ms| ms > 0) {
+        let dur = format_duration(thinking_ms);
+        tooltip_lines.push(t!("item-turn-thinking", duration = dur.as_str()).to_string());
+    }
+    if let Some(tok) = &tokens {
+        tooltip_lines.push(tok.clone());
+    }
+    let details_tooltip = (!tooltip_lines.is_empty()).then(|| tooltip_lines.join("\n"));
 
     if stop_label.is_none()
         && duration.is_none()
         && tokens.is_none()
+        && changed_run.is_none()
         && !has_copy
         && fork_info.is_none()
     {
         return None;
     }
 
-    // Matches Verre's `<TurnEnd />` footer: [stopLabel] [Copy] [Fork] [duration / tokens]
+    // Matches Verre's `<TurnEnd />` footer: [stopLabel] [Copy] [Fork] [duration (tooltip)] [changed model/effort]
     ui.row()
         .w_fill()
         .px(2)
@@ -1489,15 +1654,27 @@ fn render_turn_end(
                     action = Some(TimelineAction::ForkThread { turn_id });
                 }
             }
-            match (duration, tokens) {
-                (Some(dur), Some(tok)) => {
+            match (duration, details_tooltip) {
+                (Some(dur), Some(tip)) => {
                     let resp = ui.text(dur).text_sm().muted().ml(2).response();
-                    ui.tooltip_with(&resp, tok).side(Side::Top);
+                    ui.tooltip_with(&resp, tip).side(Side::Top);
                 }
-                (Some(meta), None) | (None, Some(meta)) => {
-                    ui.text(meta).text_sm().muted().ml(2);
+                (Some(dur), None) => {
+                    ui.text(dur).text_sm().muted().ml(2);
+                }
+                (None, Some(tip)) => {
+                    if let Some(tok) = tokens {
+                        let resp = ui.text(&tok).text_sm().muted().ml(2).response();
+                        if tip != tok {
+                            ui.tooltip_with(&resp, tip).side(Side::Top);
+                        }
+                    }
                 }
                 (None, None) => {}
+            }
+            if let Some(changed) = changed_run {
+                ui.text("·").text_sm().muted();
+                ui.text(changed).text_sm().muted().truncate();
             }
         });
 
@@ -1731,10 +1908,17 @@ fn render_single_item(
             stop_reason,
             usage,
             duration_ms,
+            run,
         } => {
-            if let Some(a) =
-                render_turn_end(ui, item, *stop_reason, usage.as_ref(), *duration_ms, caps)
-            {
+            if let Some(a) = render_turn_end(
+                ui,
+                item,
+                *stop_reason,
+                usage.as_ref(),
+                *duration_ms,
+                run,
+                caps,
+            ) {
                 action = Some(a);
             }
         }
@@ -1774,16 +1958,14 @@ fn render_worklog_tool_row(
     } else {
         String::new()
     };
+    let is_omitted = omitted_body(call).is_some();
+    let exit_code = failed.then(|| tool_exit_code(call)).flatten();
     let expandable = !call.content.is_empty()
         || !call.locations.is_empty()
         || call.input.is_some()
         || call.output.is_some();
 
-    let title = if !call.title.trim().is_empty() {
-        call.title.trim()
-    } else {
-        call.name.as_deref().unwrap_or("Tool call")
-    };
+    let title = format_tool_title(call);
     let (diff_add, diff_del) = tool_diff_counts(&call.content);
     let icon_color = if failed {
         theme.danger
@@ -1834,7 +2016,7 @@ fn render_worklog_tool_row(
                 }
 
                 if activity.is_empty() {
-                    ui.text(title)
+                    ui.text(&title)
                         .text_sm()
                         .text_color(label_color)
                         .truncate()
@@ -1846,7 +2028,7 @@ fn render_worklog_tool_row(
                         .gap(6)
                         .items_center()
                         .children(|ui| {
-                            ui.text(title).text_sm().text_color(label_color).truncate();
+                            ui.text(&title).text_sm().text_color(label_color).truncate();
                             ui.text(&activity).text_sm().muted().truncate().w_fill();
                         });
                 }
@@ -1870,6 +2052,11 @@ fn render_worklog_tool_row(
 
                 if matches!(call.status, ToolStatus::Cancelled) {
                     ui.text(t!("timeline-cancelled")).text_sm().muted();
+                } else if let Some(code) = exit_code {
+                    ui.text(format!("exit {code}"))
+                        .text_sm()
+                        .mono()
+                        .text_color(theme.danger);
                 } else if failed {
                     ui.icon(IconName::Close).size(12).text_color(theme.danger);
                 }
@@ -1897,6 +2084,13 @@ fn render_worklog_tool_row(
                 drafts.expanded_steps.remove(state_key);
             } else {
                 drafts.expanded_steps.insert(state_key.to_owned());
+                if is_omitted && depth == 0 && !drafts.loading_tool_items.contains(&item.id) {
+                    drafts.failed_tool_items.remove(&item.id);
+                    drafts.loading_tool_items.insert(item.id.clone());
+                    action = Some(TimelineAction::LoadToolItem {
+                        item_id: item.id.clone(),
+                    });
+                }
             }
         }
 
@@ -2069,6 +2263,53 @@ fn render_worklog_tool_row(
                                     ToolContent::Image { mime_type, .. } => {
                                         ui.badge(format!("Tool image ({mime_type})"));
                                     }
+                                    ToolContent::Omitted { .. } => {
+                                        if let Some(err) =
+                                            drafts.failed_tool_items.get(&item.id).cloned()
+                                        {
+                                            ui.row().w_fill().gap(8).items_center().children(
+                                                |ui| {
+                                                    ui.text(err)
+                                                        .text_sm()
+                                                        .text_color(theme.danger)
+                                                        .truncate()
+                                                        .w_fill();
+                                                    if ui
+                                                        .button(t!("action-retry"))
+                                                        .icon(IconName::Refresh)
+                                                        .small()
+                                                        .outline()
+                                                        .clicked()
+                                                    {
+                                                        drafts.failed_tool_items.remove(&item.id);
+                                                        drafts
+                                                            .loading_tool_items
+                                                            .insert(item.id.clone());
+                                                        action =
+                                                            Some(TimelineAction::LoadToolItem {
+                                                                item_id: item.id.clone(),
+                                                            });
+                                                    }
+                                                },
+                                            );
+                                        } else {
+                                            if depth == 0
+                                                && !drafts.loading_tool_items.contains(&item.id)
+                                                && action.is_none()
+                                            {
+                                                drafts.loading_tool_items.insert(item.id.clone());
+                                                action = Some(TimelineAction::LoadToolItem {
+                                                    item_id: item.id.clone(),
+                                                });
+                                            }
+                                            ui.row().gap(6).items_center().children(|ui| {
+                                                ui.spinner().size(13);
+                                                ui.text(t!("timeline-loading-tool-output"))
+                                                    .text_sm()
+                                                    .muted();
+                                            });
+                                        }
+                                    }
                                 });
                             }
                         }
@@ -2116,6 +2357,17 @@ fn render_worklog_tool_row(
     action
 }
 
+fn format_countdown(ms: i64) -> String {
+    let secs = ((ms.max(0) + 999) / 1000) as u64;
+    let mins = secs / 60;
+    let rem = secs % 60;
+    if mins > 0 {
+        format!("{mins}:{rem:02}")
+    } else {
+        format!("{rem}s")
+    }
+}
+
 fn render_request(
     ui: &mut Ui<'_>,
     req: &InteractionRequest,
@@ -2126,14 +2378,39 @@ fn render_request(
     let sem = semantics(&theme);
 
     if let Some(resolution) = &req.resolution {
+        let rejected = match resolution {
+            RequestResolution::Cancelled | RequestResolution::TimedOut => true,
+            RequestResolution::Selected { option_id } => match &req.body {
+                RequestBody::Permission { options } => options
+                    .iter()
+                    .find(|o| o.id == *option_id)
+                    .is_some_and(|o| {
+                        matches!(
+                            o.kind,
+                            PermissionOptionKind::RejectOnce | PermissionOptionKind::RejectAlways
+                        )
+                    }),
+                _ => false,
+            },
+            RequestResolution::Answered { .. } => false,
+        };
         let summary = match resolution {
             RequestResolution::Selected { option_id } => {
-                t!("timeline-approved", id = option_id.as_str()).to_string()
+                let label = match &req.body {
+                    RequestBody::Permission { options } => options
+                        .iter()
+                        .find(|o| o.id == *option_id)
+                        .map(|o| o.label.as_str())
+                        .unwrap_or(option_id.as_str()),
+                    _ => option_id.as_str(),
+                };
+                t!("timeline-approved", id = label).to_string()
             }
             RequestResolution::Answered { answers } => {
                 t!("timeline-answered", count = answers.len()).to_string()
             }
             RequestResolution::Cancelled => t!("timeline-cancelled").to_string(),
+            RequestResolution::TimedOut => t!("timeline-timed-out").to_string(),
         };
         ui.row()
             .w_fill()
@@ -2144,15 +2421,28 @@ fn render_request(
             .bg(theme.muted)
             .rounded_md()
             .children(|ui| {
-                ui.icon(IconName::ShieldCheck)
-                    .size(14)
-                    .text_color(theme.success);
+                if rejected {
+                    ui.icon(IconName::Shield).size(14).text_color(theme.danger);
+                } else {
+                    ui.icon(IconName::ShieldCheck)
+                        .size(14)
+                        .text_color(theme.success);
+                }
                 ui.text(&req.title).text_sm().font_medium();
                 ui.spacer();
-                ui.badge(summary);
+                let b = ui.badge(summary);
+                if rejected {
+                    b.danger();
+                }
             });
         return None;
     }
+
+    let countdown_text = req.expires_at.map(|exp| {
+        let remaining = (exp - now_ms()).max(0);
+        let formatted = format_countdown(remaining);
+        t!("timeline-auto-deny-in", time = formatted.as_str()).to_string()
+    });
 
     ui.column()
         .w_fill()
@@ -2167,7 +2457,14 @@ fn render_request(
                     .size(16)
                     .text_color(theme.warning);
                 ui.text(&req.title).font_semibold().w_fill();
-                ui.badge(t!("timeline-action-needed")).warning();
+                if let Some(cd) = &countdown_text {
+                    ui.text(cd).text_sm().mono().text_color(theme.warning);
+                }
+                if !req.blocking {
+                    ui.badge(t!("timeline-open-question")).warning();
+                } else {
+                    ui.badge(t!("timeline-action-needed")).warning();
+                }
             });
 
             if let Some(detail) = &req.detail {

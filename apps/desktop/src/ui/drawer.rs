@@ -4,7 +4,7 @@ use base64::Engine;
 use cpui::{t, Bitmap, Color, IconName, Sizing, Ui};
 use verre_proto::{
     rpc::{FilePreviewContent, GitDiffResult, GitStatusResult, WorkspaceFileResult},
-    RawDirection, RawEntry,
+    RawDirection, RawEntry, SideAnswer,
 };
 
 use crate::{
@@ -35,6 +35,9 @@ pub struct DrawerState {
     pub tab: Option<DrawerTab>,
     pub git_cwd: Option<String>,
     pub git_status: Option<Result<GitStatusResult, String>>,
+    /// Why the latest read of the current folder's Git status failed; `git_status` keeps the
+    /// previous snapshot if one existed for the same folder (matching Verre #41).
+    pub git_status_error: Option<String>,
     pub selected_diff_path: Option<String>,
     pub git_diff: Option<Result<GitDiffResult, String>>,
     pub file_query: String,
@@ -74,6 +77,23 @@ impl DrawerState {
         id
     }
 
+    pub fn apply_git_status(&mut self, cwd: String, result: Result<GitStatusResult, String>) {
+        let same_cwd = self.git_cwd.as_deref() == Some(cwd.as_str());
+        self.git_cwd = Some(cwd);
+        match result {
+            Ok(status) => {
+                self.git_status_error = None;
+                self.git_status = Some(Ok(status));
+            }
+            Err(err) => {
+                self.git_status_error = Some(err.clone());
+                if !same_cwd || self.git_status.is_none() {
+                    self.git_status = Some(Err(err));
+                }
+            }
+        }
+    }
+
     pub fn settle_side_question(
         &mut self,
         thread_id: &str,
@@ -86,6 +106,23 @@ impl DrawerState {
                     Ok(answer) => entry.answer = Some(answer),
                     Err(err) => entry.error = Some(err),
                 }
+            }
+        }
+    }
+
+    /// Removes local settled side-question entries once the host broadcasts persisted `side_answers`.
+    pub fn prune_persisted_side_questions(&mut self, thread_id: &str, persisted: &[SideAnswer]) {
+        if persisted.is_empty() {
+            return;
+        }
+        if let Some(entries) = self.side_questions.get_mut(thread_id) {
+            entries.retain(|entry| {
+                entry.error.is_some()
+                    || entry.answer.is_none()
+                    || !persisted.iter().any(|p| p.question == entry.question)
+            });
+            if entries.is_empty() {
+                self.side_questions.remove(thread_id);
             }
         }
     }
@@ -135,12 +172,15 @@ pub fn show_drawer(
     cwd: Option<&str>,
     thread_id: Option<&str>,
     can_side_question: bool,
+    side_question_history: bool,
+    persisted_side_answers: &[SideAnswer],
 ) -> Option<DrawerAction> {
     let mut action = None;
     let theme = ui.theme();
-    let has_side_entries = thread_id
-        .and_then(|tid| state.side_questions.get(tid))
-        .is_some_and(|list| !list.is_empty());
+    let has_side_entries = !persisted_side_answers.is_empty()
+        || thread_id
+            .and_then(|tid| state.side_questions.get(tid))
+            .is_some_and(|list| !list.is_empty());
     let show_side_tab =
         can_side_question || has_side_entries || state.active_tab() == DrawerTab::Side;
 
@@ -205,7 +245,14 @@ pub fn show_drawer(
                     }
                 }
                 DrawerTab::Side => {
-                    if let Some(a) = render_side_tab(ui, state, thread_id, can_side_question) {
+                    if let Some(a) = render_side_tab(
+                        ui,
+                        state,
+                        thread_id,
+                        can_side_question,
+                        side_question_history,
+                        persisted_side_answers,
+                    ) {
                         action = Some(a);
                     }
                 }
@@ -307,11 +354,13 @@ fn render_git_tab(
     ui.separator();
 
     ui.scroll().fill().min_w(0).px(8).py(8).children(|ui| {
-        ui.column()
-            .w_fill()
-            .min_w(0)
-            .gap(4)
-            .children(|ui| match &state.git_status {
+        ui.column().w_fill().min_w(0).gap(4).children(|ui| {
+            if let Some(err) = state.git_status_error.as_deref() {
+                if matches!(state.git_status, Some(Ok(_))) {
+                    ui.alert(err).danger();
+                }
+            }
+            match &state.git_status {
                 None => {
                     ui.row().p(8).gap(8).items_center().children(|ui| {
                         ui.spinner().size(14);
@@ -514,7 +563,8 @@ fn render_git_tab(
                         });
                     }
                 }
-            });
+            }
+        });
     });
 
     action
@@ -939,6 +989,8 @@ fn render_side_tab(
     state: &mut DrawerState,
     thread_id: Option<&str>,
     can_side_question: bool,
+    side_question_history: bool,
+    persisted_answers: &[SideAnswer],
 ) -> Option<DrawerAction> {
     let mut action = None;
     let theme = ui.theme();
@@ -959,10 +1011,11 @@ fn render_side_tab(
         return None;
     };
 
-    let entries = state.side_questions.get(tid).cloned().unwrap_or_default();
-    let pending = entries
+    let local_entries = state.side_questions.get(tid).cloned().unwrap_or_default();
+    let pending = local_entries
         .iter()
         .any(|e| e.answer.is_none() && e.error.is_none());
+    let has_any = !persisted_answers.is_empty() || !local_entries.is_empty();
 
     ui.row()
         .w_fill()
@@ -980,7 +1033,7 @@ fn render_side_tab(
                 .text_sm()
                 .truncate()
                 .w_fill();
-            if !entries.is_empty()
+            if has_any
                 && ui
                     .button(t!("side-clear"))
                     .icon(IconName::Trash)
@@ -1003,7 +1056,7 @@ fn render_side_tab(
         .stick_to_end()
         .p(12)
         .children(|ui| {
-            if entries.is_empty() {
+            if !has_any {
                 ui.column()
                     .w_fill()
                     .py(32)
@@ -1020,11 +1073,51 @@ fn render_side_tab(
                         .text_sm()
                         .muted()
                         .w_fill();
+                        if can_side_question && !side_question_history {
+                            ui.text(t!("side-separate")).text_sm().muted().w_fill();
+                        }
                     });
             } else {
                 ui.column().w_fill().min_w(0).gap(14).children(|ui| {
-                    for entry in &entries {
-                        ui.key(entry.id, |ui| {
+                    if !side_question_history {
+                        ui.text(t!("side-separate")).text_sm().muted().w_fill();
+                    }
+                    for entry in persisted_answers {
+                        ui.key(("persisted", &entry.id), |ui| {
+                            ui.column().w_fill().min_w(0).gap(8).children(|ui| {
+                                ui.row().w_fill().min_w(0).children(|ui| {
+                                    ui.spacer();
+                                    ui.column()
+                                        .max_w(280)
+                                        .px(12)
+                                        .py(8)
+                                        .bg(sem.user_bubble_bg)
+                                        .rounded(14)
+                                        .children(|ui| {
+                                            ui.text(&entry.question)
+                                                .text_sm()
+                                                .text_color(sem.user_bubble_fg)
+                                                .w_fill()
+                                                .selectable();
+                                        });
+                                });
+                                ui.column().w_fill().min_w(0).children(|ui| {
+                                    render_markdown(ui, &entry.answer);
+                                });
+                            });
+                        });
+                    }
+                    for entry in &local_entries {
+                        // Skip local settled entries already mirrored into persisted_answers.
+                        if entry.error.is_none()
+                            && entry.answer.is_some()
+                            && persisted_answers
+                                .iter()
+                                .any(|p| p.question == entry.question)
+                        {
+                            continue;
+                        }
+                        ui.key(("local", entry.id), |ui| {
                             ui.column().w_fill().min_w(0).gap(8).children(|ui| {
                                 ui.row().w_fill().min_w(0).children(|ui| {
                                     ui.spacer();

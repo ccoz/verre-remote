@@ -14,9 +14,9 @@ path = "src/main.rs"
 [dependencies]
 base64 = "0.22"
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
-cpui = { version = "0.4.0", features = ["i18n", "png", "jpeg", "webp"] }
-cpui-desktop = "0.4.0"
-cpui-notify = "0.4.0"
+cpui = { version = "0.4.3", features = ["i18n", "png", "jpeg", "webp"] }
+cpui-desktop = "0.4.3"
+cpui-notify = "0.4.3"
 dirs = "6"
 pulldown-cmark = { version = "0.13", default-features = false }
 serde.workspace = true
@@ -27,6 +27,6 @@ verre-proto = { path = "../../crates/verre-proto" }
 
 [dev-dependencies]
 axum = { version = "0.8", features = ["ws"] }
-cpui-test = "0.4.0"
+cpui-test = "0.4.3"
 tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }

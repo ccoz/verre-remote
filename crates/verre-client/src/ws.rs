@@ -29,8 +29,9 @@ use verre_proto::{
         PresenceParams, ProjectAddParams, ProjectArchiveParams, ProjectArchiveResult,
         ProjectUpdateParams, ProjectsResult, RemoteRevokeParams, RemoteStatus, RewindFilesResult,
         RpcRequest, RpcResponse, SearchParams, SearchResult, ServerEvent, Settings,
-        SettingsUpdateParams, ThreadAcknowledgeFailureParams, ThreadDeleteParams,
-        ThreadDetachParams, ThreadFindParams, ThreadFindResult, ThreadForkParams, ThreadIdParams,
+        SettingsUpdateParams, ThreadAcknowledgeFailureParams, ThreadCancelSendParams,
+        ThreadCancelSendResult, ThreadDeleteParams, ThreadDetachParams, ThreadFindParams,
+        ThreadFindResult, ThreadForkParams, ThreadIdParams, ThreadItemParams, ThreadItemResult,
         ThreadItemsParams, ThreadItemsResult, ThreadOpenParams, ThreadOpenResult,
         ThreadQueueCancelParams, ThreadQueueCancelResult, ThreadRawParams, ThreadRawResult,
         ThreadRespondParams, ThreadResult, ThreadRewindFilesParams, ThreadRollbackParams,
@@ -40,7 +41,7 @@ use verre_proto::{
         VoiceTranscribeParams, VoiceTranscribeResult, VoiceWarmupParams, WorkspaceFileParams,
         WorkspaceFileResult, WorkspacePathParams, WorktreesResult,
     },
-    Project, ThreadSummary, PROTOCOL_VERSION,
+    Item, Project, ThreadSummary, PROTOCOL_VERSION,
 };
 
 use crate::{
@@ -103,6 +104,7 @@ pub struct RemoteClient {
     events_tx: broadcast::Sender<ClientNotification>,
     store: Arc<RwLock<ClientStore>>,
     state: Arc<RwLock<ConnectionState>>,
+    opening_threads: Arc<RwLock<HashSet<String>>>,
     visible: Arc<AtomicBool>,
     shutdown: Arc<Notify>,
 }
@@ -114,6 +116,7 @@ impl RemoteClient {
         let (events_tx, _) = broadcast::channel(256);
         let store = Arc::new(RwLock::new(ClientStore::default()));
         let state = Arc::new(RwLock::new(ConnectionState::Connecting));
+        let opening_threads = Arc::new(RwLock::new(HashSet::new()));
         let visible = Arc::new(AtomicBool::new(true));
         let shutdown = Arc::new(Notify::new());
         let next_id = Arc::new(AtomicU64::new(1));
@@ -126,6 +129,7 @@ impl RemoteClient {
             events_tx: events_tx.clone(),
             store: store.clone(),
             state: state.clone(),
+            opening_threads: opening_threads.clone(),
             visible: visible.clone(),
             shutdown: shutdown.clone(),
         });
@@ -140,6 +144,7 @@ impl RemoteClient {
                 events_tx,
                 store,
                 state,
+                opening_threads,
                 visible,
                 shutdown,
                 next_id,
@@ -322,20 +327,56 @@ impl RemoteClient {
         thread_id: String,
         limit: Option<u32>,
     ) -> Result<ThreadOpenResult> {
-        let result: ThreadOpenResult = self
+        self.threads_open_with_options(thread_id, limit, Some(true))
+            .await
+    }
+
+    pub async fn threads_open_with_options(
+        &self,
+        thread_id: String,
+        limit: Option<u32>,
+        collapsed: Option<bool>,
+    ) -> Result<ThreadOpenResult> {
+        self.opening_threads
+            .write()
+            .unwrap()
+            .insert(thread_id.clone());
+        let res: Result<ThreadOpenResult> = self
             .call(
                 "threads.open",
                 &ThreadOpenParams {
                     thread_id: thread_id.clone(),
                     limit,
+                    collapsed,
                 },
             )
-            .await?;
+            .await;
+        self.opening_threads.write().unwrap().remove(&thread_id);
+        let result = res?;
         self.store.write().unwrap().open_thread(result.clone());
         let _ = self
             .events_tx
             .send(ClientNotification::TimelineUpdated { thread_id });
         Ok(result)
+    }
+
+    pub async fn threads_item(&self, thread_id: String, item_id: String) -> Result<Item> {
+        let result: ThreadItemResult = self
+            .call(
+                "threads.item",
+                &ThreadItemParams {
+                    thread_id: thread_id.clone(),
+                    item_id,
+                },
+            )
+            .await?;
+        if let Some(tl) = self.store.write().unwrap().open_threads.get_mut(&thread_id) {
+            tl.replace_item(result.item.clone());
+        }
+        let _ = self
+            .events_tx
+            .send(ClientNotification::TimelineUpdated { thread_id });
+        Ok(result.item)
     }
 
     pub async fn threads_close(&self, thread_id: String) -> Result<()> {
@@ -367,6 +408,7 @@ impl RemoteClient {
                     before,
                     after: None,
                     limit,
+                    collapsed: Some(true),
                 },
             )
             .await?;
@@ -377,6 +419,10 @@ impl RemoteClient {
             .events_tx
             .send(ClientNotification::TimelineUpdated { thread_id });
         Ok(page)
+    }
+
+    pub async fn threads_items_raw(&self, params: ThreadItemsParams) -> Result<ThreadItemsResult> {
+        self.call("threads.items", &params).await
     }
 
     pub async fn threads_find(&self, params: ThreadFindParams) -> Result<ThreadFindResult> {
@@ -401,6 +447,16 @@ impl RemoteClient {
             .call_with_timeout("threads.send", &params, Duration::from_secs(60))
             .await?;
         Ok(())
+    }
+
+    pub async fn threads_cancel_send(&self, client_message_id: String) -> Result<bool> {
+        let res: ThreadCancelSendResult = self
+            .call(
+                "threads.cancelSend",
+                &ThreadCancelSendParams { client_message_id },
+            )
+            .await?;
+        Ok(res.cancelled)
     }
 
     pub async fn threads_cancel_queued(
@@ -463,6 +519,35 @@ impl RemoteClient {
     ) -> Result<ThreadSideQuestionResult> {
         self.call_with_timeout("threads.sideQuestion", &params, Duration::from_secs(90))
             .await
+    }
+
+    pub async fn threads_clear_side_answers(&self, thread_id: String) -> Result<()> {
+        let _: Empty = self
+            .call(
+                "threads.clearSideAnswers",
+                &ThreadIdParams {
+                    thread_id: thread_id.clone(),
+                },
+            )
+            .await?;
+        if let Some(tl) = self.store.write().unwrap().open_threads.get_mut(&thread_id) {
+            tl.side_answers.clear();
+        }
+        let _ = self
+            .events_tx
+            .send(ClientNotification::TimelineUpdated { thread_id });
+        Ok(())
+    }
+
+    pub async fn threads_attach(&self, thread_id: String) -> Result<()> {
+        let _: Empty = self
+            .call_with_timeout(
+                "threads.attach",
+                &ThreadIdParams { thread_id },
+                Duration::from_secs(60),
+            )
+            .await?;
+        Ok(())
     }
 
     pub async fn threads_update(&self, params: ThreadUpdateParams) -> Result<ThreadSummary> {
@@ -654,6 +739,7 @@ struct SupervisorArgs {
     events_tx: broadcast::Sender<ClientNotification>,
     store: Arc<RwLock<ClientStore>>,
     state: Arc<RwLock<ConnectionState>>,
+    opening_threads: Arc<RwLock<HashSet<String>>>,
     visible: Arc<AtomicBool>,
     shutdown: Arc<Notify>,
     next_id: Arc<AtomicU64>,
@@ -1011,10 +1097,14 @@ fn handle_text_frame(
                 }
             }
             if let Some(thread_id) = effects.gap_thread_id {
-                if let Some(client) = weak_client.upgrade() {
-                    tokio::spawn(async move {
-                        let _ = client.threads_open(thread_id, None).await;
-                    });
+                // Reopen a thread only once while an open is already in flight (matches Verre #38).
+                let already_opening = args.opening_threads.read().unwrap().contains(&thread_id);
+                if !already_opening {
+                    if let Some(client) = weak_client.upgrade() {
+                        tokio::spawn(async move {
+                            let _ = client.threads_open(thread_id, None).await;
+                        });
+                    }
                 }
             }
             if let Some(thread_id) = effects.timeline_changed {

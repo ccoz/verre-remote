@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use verre_proto::{
     rpc::{AppInfo, ServerEvent, StorageStatus, ThreadItemsResult, ThreadOpenResult},
     AgentInfo, ConfigOption, InteractionRequest, Item, ItemKind, Project, QueuedMessage,
-    SlashCommand, ThreadEvent, ThreadStatus, ThreadSummary, ThreadUsage,
+    SideAnswer, SlashCommand, ThreadEvent, ThreadStatus, ThreadSummary, ThreadUsage,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +47,7 @@ pub struct ThreadTimeline {
     pub commands: Vec<SlashCommand>,
     pub usage: ThreadUsage,
     pub queue: Vec<QueuedMessage>,
+    pub side_answers: Vec<SideAnswer>,
     index: HashMap<String, usize>,
 }
 
@@ -64,8 +65,13 @@ impl ThreadTimeline {
             commands: open.commands,
             usage: open.usage,
             queue: open.queue,
+            side_answers: open.side_answers,
             index,
         }
+    }
+
+    pub fn replace_item(&mut self, item: Item) {
+        self.upsert_item(item);
     }
 
     pub fn oldest_ordinal(&self) -> Option<u64> {
@@ -151,6 +157,10 @@ impl ThreadTimeline {
                 self.queue = messages;
                 ApplyOutcome::Applied
             }
+            ThreadEvent::SideAnswers { answers } => {
+                self.side_answers = answers;
+                ApplyOutcome::Applied
+            }
         }
     }
 
@@ -199,7 +209,7 @@ pub struct ClientStore {
     pub active_thread_ids: HashSet<String>,
     pub open_threads: HashMap<String, ThreadTimeline>,
     pub index_progress: HashMap<String, IndexProgress>,
-    seen_alerts: HashMap<String, (ThreadStatus, Option<String>)>,
+    seen_alerts: HashMap<String, (ThreadStatus, bool, Option<String>)>,
 }
 
 #[derive(Debug, Default)]
@@ -234,7 +244,11 @@ impl ClientStore {
         for thread in list {
             self.seen_alerts.insert(
                 thread.id.clone(),
-                (thread.status, thread.unseen_failure_id.clone()),
+                (
+                    thread.status,
+                    thread.open_question,
+                    thread.unseen_failure_id.clone(),
+                ),
             );
             self.threads.insert(thread.id.clone(), thread);
         }
@@ -244,7 +258,13 @@ impl ClientStore {
         for thread in list {
             self.seen_alerts
                 .entry(thread.id.clone())
-                .or_insert_with(|| (thread.status, thread.unseen_failure_id.clone()));
+                .or_insert_with(|| {
+                    (
+                        thread.status,
+                        thread.open_question,
+                        thread.unseen_failure_id.clone(),
+                    )
+                });
             self.threads.insert(thread.id.clone(), thread);
         }
     }
@@ -258,7 +278,11 @@ impl ClientStore {
         let id = open.thread.id.clone();
         self.seen_alerts.insert(
             id.clone(),
-            (open.thread.status, open.thread.unseen_failure_id.clone()),
+            (
+                open.thread.status,
+                open.thread.open_question,
+                open.thread.unseen_failure_id.clone(),
+            ),
         );
         self.threads.insert(id.clone(), open.thread.clone());
         self.open_threads
@@ -395,6 +419,7 @@ impl ClientStore {
                 self.apply_storage_status(&status);
             }
             ServerEvent::RemoteUpdated { .. }
+            | ServerEvent::HostsUpdated { .. }
             | ServerEvent::AppNavigate { .. }
             | ServerEvent::VoiceProgress { .. }
             | ServerEvent::UpdateProgress { .. } => {}
@@ -408,11 +433,14 @@ impl ClientStore {
         check_transition_alerts: bool,
         effects: &mut ServerEventEffects,
     ) {
+        let needs_input = thread.status == ThreadStatus::AwaitingInput || thread.open_question;
         if check_transition_alerts {
-            if let Some((prev_status, prev_failure)) = self.seen_alerts.get(&thread.id) {
-                if thread.status == ThreadStatus::AwaitingInput
-                    && *prev_status != ThreadStatus::AwaitingInput
-                {
+            if let Some((prev_status, prev_open_question, prev_failure)) =
+                self.seen_alerts.get(&thread.id)
+            {
+                let prev_needs_input =
+                    *prev_status == ThreadStatus::AwaitingInput || *prev_open_question;
+                if needs_input && !prev_needs_input {
                     effects.alerts.push(LocalAlert {
                         kind: AlertKind::NeedsInput,
                         thread_id: thread.id.clone(),
@@ -434,12 +462,17 @@ impl ClientStore {
         }
         self.seen_alerts.insert(
             thread.id.clone(),
-            (thread.status, thread.unseen_failure_id.clone()),
+            (
+                thread.status,
+                thread.open_question,
+                thread.unseen_failure_id.clone(),
+            ),
         );
         if matches!(
             thread.status,
             ThreadStatus::Running | ThreadStatus::AwaitingInput
-        ) || thread.unseen_failure_id.is_some()
+        ) || thread.open_question
+            || thread.unseen_failure_id.is_some()
         {
             self.active_thread_ids.insert(thread.id.clone());
         } else {
@@ -481,6 +514,7 @@ mod tests {
             source: ThreadSource::Verre,
             origin: None,
             status,
+            open_question: false,
             live: true,
             resumable: true,
             parent: None,
@@ -512,6 +546,7 @@ mod tests {
             commands: vec![],
             usage: ThreadUsage::default(),
             queue: vec![],
+            side_answers: vec![],
         }
     }
 

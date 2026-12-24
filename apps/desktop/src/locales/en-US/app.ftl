@@ -357,3 +357,20 @@ project-added-toast = Added project { $name }
 project-add-failed = Could not add project: { $error }
 item-turn-tokens = { $input } in · { $output } out
 thread-forked = Forked conversation
+
+# Verre v0.7.11–v0.8.6+ sync
+timeline-timed-out = Timed out
+timeline-auto-deny-in = Auto-deny in { $time }
+timeline-open-question = Open question
+timeline-loading-tool-output = Loading output…
+item-turn-started = Started { $time }
+item-turn-thinking = Thought for { $duration }
+composer-leaves-thread = /{ $name } switches sessions and is not supported inside this thread.
+composer-queue-held = Will send next ({ $count })
+composer-cancel-send = Cancel send
+side-separate = Each side question starts separately and does not see earlier side answers.
+thread-mark-unread = Mark unread
+thread-mark-read = Mark read
+thread-resume-session = Resume session
+thread-resuming-session = Resuming session…
+thread-session-resumed = Session resumed on remote host

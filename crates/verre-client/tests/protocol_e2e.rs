@@ -200,6 +200,7 @@ fn sample_thread(status: ThreadStatus) -> ThreadSummary {
         source: ThreadSource::Verre,
         origin: None,
         status,
+        open_question: false,
         live: true,
         resumable: true,
         parent: None,
@@ -275,6 +276,7 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<MockState>) {
                 manage_host: false,
                 remote_client: true,
                 index_error: None,
+                self_update: false,
             };
             let resp = RpcResponse {
                 id: req.id,
@@ -381,6 +383,8 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<MockState>) {
                                     }],
                                 },
                                 resolution: None,
+                                blocking: true,
+                                expires_at: None,
                             }),
                         },
                     ],
@@ -390,6 +394,7 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<MockState>) {
                     commands: vec![],
                     usage: ThreadUsage::default(),
                     queue: vec![],
+                    side_answers: vec![],
                 };
                 let resp = RpcResponse {
                     id: req.id,

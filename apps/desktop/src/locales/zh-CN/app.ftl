@@ -357,3 +357,20 @@ project-added-toast = 已添加项目 { $name }
 project-add-failed = 添加项目失败：{ $error }
 item-turn-tokens = { $input } 输入 · { $output } 输出
 thread-forked = 已分叉新会话
+
+# Verre v0.7.11–v0.8.6+ 同步适配
+timeline-timed-out = 已超时
+timeline-auto-deny-in = { $time } 后自动拒绝
+timeline-open-question = 待回答问题
+timeline-loading-tool-output = 正在加载输出…
+item-turn-started = 开始于 { $time }
+item-turn-thinking = 思考耗时 { $duration }
+composer-leaves-thread = /{ $name } 会切换至其他会话，当前会话不支持执行此命令。
+composer-queue-held = 将在下次发送时发出（{ $count }）
+composer-cancel-send = 取消发送
+side-separate = 每次旁问都会独立执行，不会保留此前旁问的上下文。
+thread-mark-unread = 标为未读
+thread-mark-read = 标为已读
+thread-resume-session = 恢复会话
+thread-resuming-session = 正在恢复会话…
+thread-session-resumed = 已在远程主机恢复会话

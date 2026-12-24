@@ -33,6 +33,9 @@ pub enum ClientError {
     #[error("background work is still running: {0}")]
     BackgroundWork(String),
 
+    #[error("request cancelled: {0}")]
+    Cancelled(String),
+
     #[error("RPC error ({code:?}): {message}")]
     Rpc { code: ErrorCode, message: String },
 }
@@ -43,6 +46,7 @@ impl ClientError {
             ErrorCode::Unauthorized => Self::Unauthorized(message),
             ErrorCode::DeliveryUnknown => Self::DeliveryUnknown(message),
             ErrorCode::BackgroundWork => Self::BackgroundWork(message),
+            ErrorCode::Cancelled => Self::Cancelled(message),
             other => Self::Rpc {
                 code: other,
                 message,

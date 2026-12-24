@@ -45,6 +45,7 @@ pub struct ComposerState {
     pub agent_mentions: Vec<MentionTarget>,
     pub recovery: Option<PendingRecovery>,
     pub sending: bool,
+    pub in_flight_message_id: Option<String>,
     pub composer_focused: bool,
 }
 
@@ -57,6 +58,7 @@ impl ComposerState {
         self.file_suggestions.clear();
         self.recovery = None;
         self.sending = false;
+        self.in_flight_message_id = None;
     }
 
     pub fn build_content(&self) -> Vec<ContentBlock> {
@@ -137,6 +139,7 @@ impl ComposerState {
 
 pub enum ComposerAction {
     Send,
+    CancelSend,
     Interrupt,
     CancelQueued(String),
     RecoverSend,
@@ -586,10 +589,12 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
                         .bg(theme.muted)
                         .rounded_md()
                         .children(|ui| {
-                            ui.text(t!("composer-queued", count = view.queue.len()))
-                                .text_sm()
-                                .font_semibold()
-                                .muted();
+                            let header = if is_running {
+                                t!("composer-queued", count = view.queue.len())
+                            } else {
+                                t!("composer-queue-held", count = view.queue.len())
+                            };
+                            ui.text(header).text_sm().font_semibold().muted();
                             for q in view.queue {
                                 ui.key(&q.id, |ui| {
                                     let preview = q
@@ -669,6 +674,7 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
                         let q_lower = q.to_lowercase();
                         view.commands
                             .iter()
+                            .filter(|c| c.leaves_thread != Some(true))
                             .filter(|c| {
                                 q_lower.is_empty()
                                     || c.name.to_lowercase().contains(&q_lower)
@@ -685,8 +691,13 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
                     Vec::new()
                 };
                 let completing_slash = !slash_matches.is_empty();
+                let leaving_cmd = leaving_slash_command(&view.state.draft, view.commands);
+                let send_blocked_by_command = leaving_cmd.is_some();
 
-                if !completing_slash {
+                if let Some(cmd_name) = leaving_cmd {
+                    ui.alert(t!("composer-leaves-thread", name = cmd_name))
+                        .warning();
+                } else if !completing_slash {
                     if let Some(unknown_cmd) =
                         unrecognized_slash_command(&view.state.draft, view.commands)
                     {
@@ -939,7 +950,11 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
                                 && !newline_enter
                             {
                                 ui.take_key(Key::Enter);
-                                if view.connected && view.state.can_send() && !view.state.sending {
+                                if view.connected
+                                    && view.state.can_send()
+                                    && !view.state.sending
+                                    && !send_blocked_by_command
+                                {
                                     action = Some(ComposerAction::Send);
                                 }
                             }
@@ -1135,9 +1150,11 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
 
                                 ui.spacer();
 
-                                // Right-side circular stop & send buttons matching native Verre
+                                // Right-side circular stop / cancel-send & send buttons matching native Verre
                                 ui.row().gap(6).items_center().children(|ui| {
-                                    if is_running {
+                                    let can_cancel_send = view.state.sending
+                                        && view.state.in_flight_message_id.is_some();
+                                    if can_cancel_send || is_running {
                                         let (_, stop_resp) = ui
                                             .row()
                                             .w(34)
@@ -1155,15 +1172,23 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
                                                     );
                                                 });
                                             });
-                                        ui.tooltip_with(&stop_resp, t!("composer-stop"))
-                                            .side(Side::Top);
+                                        let tip = if can_cancel_send {
+                                            t!("composer-cancel-send")
+                                        } else {
+                                            t!("composer-stop")
+                                        };
+                                        ui.tooltip_with(&stop_resp, tip).side(Side::Top);
                                         if stop_resp.clicked() {
-                                            action = Some(ComposerAction::Interrupt);
+                                            action = Some(if can_cancel_send {
+                                                ComposerAction::CancelSend
+                                            } else {
+                                                ComposerAction::Interrupt
+                                            });
                                         }
                                     }
 
                                     let has_content = view.state.can_send();
-                                    if !is_running || has_content {
+                                    if (!is_running && !can_cancel_send) || has_content {
                                         let send_label = if is_running && can_steer {
                                             t!("composer-steer")
                                         } else if is_running {
@@ -1171,8 +1196,10 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
                                         } else {
                                             t!("composer-send")
                                         };
-                                        let ready =
-                                            view.connected && has_content && !view.state.sending;
+                                        let ready = view.connected
+                                            && has_content
+                                            && !view.state.sending
+                                            && !send_blocked_by_command;
                                         let bg = if ready {
                                             theme.accent
                                         } else {
@@ -1235,9 +1262,9 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
                                 render_project_picker(ui, ctrl, &mut action);
                             }
                             ui.spacer();
-                            if let Some((used_tokens, window_tokens, percent)) = context_stats {
-                                let ratio =
-                                    (used_tokens as f32 / window_tokens as f32).clamp(0.0, 1.0);
+                            if let Some(ctx) = context_stats {
+                                let percent = ctx.percent;
+                                let ratio = (percent as f32 / 100.0).clamp(0.0, 1.0);
                                 let track_ring = theme.muted_foreground.alpha(0.28);
                                 let (ring_color, val_color) = if percent >= 90 {
                                     (theme.danger, theme.danger)
@@ -1285,21 +1312,23 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
                                             .font_medium()
                                             .text_color(val_color);
                                     });
-                                let used_fmt = format_tokens(used_tokens);
-                                let win_fmt = format_tokens(window_tokens);
-                                ui.tooltip_with(
-                                    &ctx_resp,
-                                    format!(
-                                        "{} · {}",
-                                        t!("composer-context-used", n = percent),
-                                        t!(
-                                            "composer-context-tokens",
-                                            used = used_fmt.as_str(),
-                                            window = win_fmt.as_str()
-                                        ),
-                                    ),
-                                )
-                                .side(Side::Top);
+                                let tooltip_text = match ctx.tokens {
+                                    Some((used_tokens, window_tokens)) => {
+                                        let used_fmt = format_tokens(used_tokens);
+                                        let win_fmt = format_tokens(window_tokens);
+                                        format!(
+                                            "{} · {}",
+                                            t!("composer-context-used", n = percent),
+                                            t!(
+                                                "composer-context-tokens",
+                                                used = used_fmt.as_str(),
+                                                window = win_fmt.as_str()
+                                            ),
+                                        )
+                                    }
+                                    None => t!("composer-context-used", n = percent).to_string(),
+                                };
+                                ui.tooltip_with(&ctx_resp, tooltip_text).side(Side::Top);
                             }
 
                             for (idx, rl) in shown.into_iter().enumerate() {
@@ -1547,6 +1576,24 @@ fn draw_shield_off_icon(ui: &mut Ui<'_>, size: f32, color: Color) {
     });
 }
 
+pub fn leaving_slash_command<'a>(draft: &'a str, commands: &[SlashCommand]) -> Option<&'a str> {
+    let trimmed = draft.trim_start();
+    let rest = trimmed.strip_prefix('/')?;
+    let name = rest.split_whitespace().next()?;
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    let matches = commands.iter().any(|cmd| {
+        cmd.leaves_thread == Some(true)
+            && if cmd.native == Some(true) {
+                cmd.name == name
+            } else {
+                cmd.name.eq_ignore_ascii_case(name)
+            }
+    });
+    matches.then_some(name)
+}
+
 pub fn unrecognized_slash_command<'a>(
     draft: &'a str,
     commands: &[SlashCommand],
@@ -1660,25 +1707,36 @@ fn replace_trailing_at(draft: &mut String, replacement: &str) {
     }
 }
 
-/// Computes `(used_tokens, context_window, percent_0_to_100)` from `ThreadUsage`,
-/// matching native Verre's `ContextMeter`.
-pub fn context_meter_stats(usage: Option<&ThreadUsage>) -> Option<(u64, u64, u32)> {
+/// Context usage for the composer's ring meter, supporting both token counts and direct
+/// percentages (e.g. Kiro) matching native Verre's `contextLevel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextMeterStats {
+    pub percent: u32,
+    pub tokens: Option<(u64, u64)>,
+}
+
+/// Computes context level from `ThreadUsage`, matching native Verre's `contextLevel`.
+pub fn context_meter_stats(usage: Option<&ThreadUsage>) -> Option<ContextMeterStats> {
     let usage = usage?;
-    let used = usage
-        .last_turn
-        .as_ref()
-        .and_then(|t| t.context_used.or(t.input))?;
-    let window = usage
-        .last_turn
-        .as_ref()
-        .and_then(|t| t.context_window)
-        .or_else(|| usage.total.as_ref().and_then(|t| t.context_window))?;
-    if used == 0 || window == 0 {
-        return None;
+    let last = usage.last_turn.as_ref()?;
+    let used = last.context_used;
+    let window = last
+        .context_window
+        .or_else(|| usage.total.as_ref().and_then(|t| t.context_window));
+    if let (Some(used), Some(window)) = (used, window) {
+        if used > 0 && window > 0 {
+            let ratio = (used as f64 / window as f64).clamp(0.0, 1.0);
+            let percent = (ratio * 100.0).round() as u32;
+            return Some(ContextMeterStats {
+                percent,
+                tokens: Some((used, window)),
+            });
+        }
     }
-    let ratio = (used as f64 / window as f64).clamp(0.0, 1.0);
-    let percent = (ratio * 100.0).round() as u32;
-    Some((used, window, percent))
+    last.context_percent.map(|pct| ContextMeterStats {
+        percent: u32::from(pct.min(100)),
+        tokens: None,
+    })
 }
 
 /// Formats a token count cleanly (e.g. `420`, `14.6k`, `272k`, `1.0M`), matching Verre's `formatTokens`.

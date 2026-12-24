@@ -26,33 +26,36 @@ use verre_proto::{
     AgentAuth, AgentCapabilities, AgentInfo, AgentKind, AuthState, ConfigCategory, ConfigChoice,
     ConfigOption, ContentBlock, ForkCapabilities, InteractionRequest, Item, ItemKind, NoticeLevel,
     PermissionOption, PermissionOptionKind, Project, RateLimit, RawDirection, RawEntry,
-    RequestBody, SlashCommand, StopReason, ThreadSource, ThreadStatus, ThreadSummary, ThreadUsage,
-    TokenUsage, ToolCall, ToolContent, ToolKind, ToolStatus, PROTOCOL_VERSION,
+    RequestBody, RequestResolution, SideAnswer, SlashCommand, StopReason, ThreadSource,
+    ThreadStatus, ThreadSummary, ThreadUsage, TokenUsage, ToolCall, ToolContent, ToolFileStats,
+    ToolKind, ToolStatus, TurnRun, PROTOCOL_VERSION,
 };
 
 use crate::{
     app::{compute_badge_state, VerreRemoteApp},
     hosts::{ConfigStore, HostProfile},
     i18n::{install_translations, translations, LanguagePref},
-    markdown::{parse_blocks, Block},
+    markdown::{classify_unified_diff_lines, parse_blocks, Block, DiffLineKind},
     ui::{
         agent_icons::parse_svg_path,
         composer::{
-            context_meter_stats, format_tokens, is_danger_choice, partition_options,
-            short_limit_label, show_composer, slash_command_query, unrecognized_slash_command,
-            ComposerAction, ComposerState, ComposerView,
+            context_meter_stats, format_tokens, is_danger_choice, leaving_slash_command,
+            partition_options, short_limit_label, show_composer, slash_command_query,
+            unrecognized_slash_command, ComposerAction, ComposerState, ComposerView,
+            ContextMeterStats,
         },
-        drawer::{wrap_wire_payload, DrawerTab},
+        drawer::{show_drawer, wrap_wire_payload, DrawerState, DrawerTab},
         history_edit::{
             is_native_fork_turn_id, resolve_message_edit_actions, side_question_of, turn_openers,
             MessageEditAction,
         },
         hosts_dialog::PairFormState,
-        subagent::{subagent_activity, subagent_items},
+        subagent::{omitted_body, subagent_activity, subagent_items},
         tilde_path,
         timeline::{
-            anchored_offset_after_prepend, format_resume_command, format_thread_as_markdown,
-            show_timeline, QuestionDrafts, ThreadFindState, TimelineAction, TimelineScrollState,
+            anchored_offset_after_prepend, compute_turn_meta, format_resume_command,
+            format_thread_as_markdown, show_timeline, tool_diff_counts, QuestionDrafts,
+            ThreadFindState, TimelineAction, TimelineScrollState,
         },
     },
 };
@@ -177,12 +180,14 @@ fn slash_command_detection_flags_unknown_and_accepts_known() {
             name: "compact".into(),
             description: None,
             input_hint: None,
+            leaves_thread: None,
         },
         SlashCommand {
             native: None,
             name: "review".into(),
             description: None,
             input_hint: None,
+            leaves_thread: None,
         },
     ];
     assert_eq!(unrecognized_slash_command("/compact", &cmds), None);
@@ -490,6 +495,7 @@ async fn handle_mock_ws(mut socket: WebSocket, state: Arc<MockServerState>) {
         source: ThreadSource::Verre,
         origin: None,
         status: ThreadStatus::AwaitingInput,
+        open_question: false,
         live: true,
         resumable: true,
         parent: None,
@@ -518,6 +524,7 @@ async fn handle_mock_ws(mut socket: WebSocket, state: Arc<MockServerState>) {
                 manage_host: false,
                 remote_client: true,
                 index_error: None,
+                self_update: false,
             })
             .unwrap(),
             "agents.list" => serde_json::to_value(AgentsResult {
@@ -614,6 +621,8 @@ async fn handle_mock_ws(mut socket: WebSocket, state: Arc<MockServerState>) {
                                 }],
                             },
                             resolution: None,
+                            blocking: true,
+                            expires_at: None,
                         }),
                     },
                 ],
@@ -636,6 +645,7 @@ async fn handle_mock_ws(mut socket: WebSocket, state: Arc<MockServerState>) {
                 commands: vec![],
                 usage: ThreadUsage::default(),
                 queue: vec![],
+                side_answers: vec![],
             })
             .unwrap(),
             "threads.respond" => {
@@ -924,6 +934,7 @@ fn timeline_worklog_expands_steps_and_surfaces_delegated_child_card() {
         source: ThreadSource::Verre,
         origin: None,
         status: ThreadStatus::Idle,
+        open_question: false,
         live: false,
         resumable: true,
         parent: None,
@@ -946,6 +957,7 @@ fn timeline_worklog_expands_steps_and_surfaces_delegated_child_card() {
         source: ThreadSource::Verre,
         origin: None,
         status: ThreadStatus::Idle,
+        open_question: false,
         live: false,
         resumable: true,
         parent: None,
@@ -1078,6 +1090,7 @@ fn timeline_worklog_expands_steps_and_surfaces_delegated_child_card() {
         commands: vec![],
         usage: ThreadUsage::default(),
         queue: vec![],
+        side_answers: vec![],
     });
     // Keep clippy happy on mut binding if needed
     timeline.has_more = false;
@@ -1191,6 +1204,7 @@ fn history_edit_resolution_matches_verre_v0_7_6_rules() {
             stop_reason,
             duration_ms: Some(100),
             usage: None,
+            run: TurnRun::default(),
         },
     };
     let mk_notice = |id: &str, ord: u64| Item {
@@ -1346,6 +1360,7 @@ fn timeline_surfaces_per_turn_fork_and_branch_edit_for_antigravity_v0_7_6() {
         source: ThreadSource::Verre,
         origin: None,
         status: ThreadStatus::Idle,
+        open_question: false,
         live: false,
         resumable: true,
         parent: None,
@@ -1418,6 +1433,7 @@ fn timeline_surfaces_per_turn_fork_and_branch_edit_for_antigravity_v0_7_6() {
                     stop_reason: StopReason::EndTurn,
                     duration_ms: Some(2000),
                     usage: None,
+                    run: TurnRun::default(),
                 },
             },
             Item {
@@ -1438,6 +1454,7 @@ fn timeline_surfaces_per_turn_fork_and_branch_edit_for_antigravity_v0_7_6() {
         commands: vec![],
         usage: ThreadUsage::default(),
         queue: vec![],
+        side_answers: vec![],
     });
 
     struct HarnessApp {
@@ -1517,13 +1534,17 @@ fn composer_renders_context_percent_meter_and_slash_command_autocomplete() {
             reasoning: Some(120),
             context_used: Some(48_960),
             context_window: Some(272_000),
+            context_percent: None,
         }),
         total: None,
         rate_limits: vec![],
     };
     assert_eq!(
         context_meter_stats(Some(&usage)),
-        Some((48_960, 272_000, 18))
+        Some(ContextMeterStats {
+            percent: 18,
+            tokens: Some((48_960, 272_000)),
+        })
     );
     assert_eq!(format_tokens(420), "420");
     assert_eq!(format_tokens(14_620), "14.6k");
@@ -1583,6 +1604,7 @@ fn composer_renders_context_percent_meter_and_slash_command_autocomplete() {
             description: Some("Compact conversation context".into()),
             input_hint: None,
             native: Some(true),
+            leaves_thread: None,
         }],
     };
     let mut harness = Harness::with(Setup::new().size(900, 420), app);
@@ -1659,6 +1681,7 @@ fn thread_find_markdown_export_and_resume_command_helpers() {
             source: ThreadSource::Verre,
             origin: None,
             status: ThreadStatus::Idle,
+            open_question: false,
             live: false,
             resumable: true,
             parent: None,
@@ -1698,6 +1721,7 @@ fn thread_find_markdown_export_and_resume_command_helpers() {
         commands: vec![],
         usage: ThreadUsage::default(),
         queue: vec![],
+        side_answers: vec![],
     });
     let md = format_thread_as_markdown(&tl, "Claude Code");
     assert!(md.contains("# Demo Chat"));
@@ -1813,6 +1837,7 @@ fn timeline_renders_claude_code_subagent_steps_and_failure_details() {
             source: ThreadSource::Verre,
             origin: None,
             status: ThreadStatus::Idle,
+            open_question: false,
             live: false,
             resumable: true,
             parent: None,
@@ -1877,6 +1902,7 @@ fn timeline_renders_claude_code_subagent_steps_and_failure_details() {
         commands: vec![],
         usage: ThreadUsage::default(),
         queue: vec![],
+        side_answers: vec![],
     };
 
     struct SubagentTimelineApp {
@@ -2007,6 +2033,7 @@ fn add_project_via_folder_browser_from_sidebar_and_new_thread_project_picker() {
                                     manage_host: true,
                                     remote_client: true,
                                     index_error: None,
+                                    self_update: false,
                                 })
                                 .unwrap(),
                                 "agents.list" => serde_json::to_value(AgentsResult {
@@ -2280,6 +2307,7 @@ fn multi_turn_timeline_allows_forking_from_any_ai_reply() {
         source: ThreadSource::Verre,
         origin: None,
         status,
+        open_question: false,
         live: false,
         resumable: true,
         parent: None,
@@ -2365,6 +2393,7 @@ fn multi_turn_timeline_allows_forking_from_any_ai_reply() {
                     stop_reason: StopReason::EndTurn,
                     duration_ms: Some(1500),
                     usage: None,
+                    run: TurnRun::default(),
                 },
             },
             // Turn 2: answer followed by a tool call before TurnEnd (previously detached!)
@@ -2422,7 +2451,9 @@ fn multi_turn_timeline_allows_forking_from_any_ai_reply() {
                         reasoning: None,
                         context_used: None,
                         context_window: None,
+                        context_percent: None,
                     }),
+                    run: TurnRun::default(),
                 },
             },
             // Turn 3: latest reply
@@ -2456,6 +2487,7 @@ fn multi_turn_timeline_allows_forking_from_any_ai_reply() {
                     stop_reason: StopReason::EndTurn,
                     duration_ms: Some(900),
                     usage: None,
+                    run: TurnRun::default(),
                 },
             },
         ],
@@ -2465,6 +2497,7 @@ fn multi_turn_timeline_allows_forking_from_any_ai_reply() {
         commands: vec![],
         usage: ThreadUsage::default(),
         queue: vec![],
+        side_answers: vec![],
     });
 
     struct MultiTurnApp {
@@ -2570,6 +2603,7 @@ fn badge_state_and_verre_v0_7_10_proto_defaults() {
         source: ThreadSource::Verre,
         origin: None,
         status,
+        open_question: false,
         live: false,
         resumable: true,
         parent: child.then(|| verre_proto::ThreadParent {
@@ -2607,5 +2641,345 @@ fn badge_state_and_verre_v0_7_10_proto_defaults() {
             count: 2,
             tone: BadgeTone::Input
         }
+    );
+
+    // Non-blocking open_question on an Idle thread also escalates the badge tone to Input
+    let mut open_q = mk("t3", ThreadStatus::Idle, false, false);
+    open_q.open_question = true;
+    assert_eq!(
+        compute_badge_state(&[open_q], &std::collections::HashSet::new()),
+        BadgeParams {
+            count: 1,
+            tone: BadgeTone::Input
+        }
+    );
+}
+
+#[test]
+fn verre_v0_8_diff_headers_context_percent_and_leaving_commands() {
+    // Unified diff lines starting with `---` or `+++` INSIDE a hunk are real del/add lines (Verre #66)
+    let diff = concat!(
+        "diff --git a/schema.sql b/schema.sql\n",
+        "index 111..222 100644\n",
+        "--- a/schema.sql\n",
+        "+++ b/schema.sql\n",
+        "@@ -1,2 +1,2 @@\n",
+        "--- old sql comment\n",
+        "+++ new marker\n",
+        " SELECT 1;\n"
+    );
+    let classified = classify_unified_diff_lines(diff);
+    assert_eq!(classified[0].0, DiffLineKind::Header);
+    assert_eq!(classified[2].0, DiffLineKind::Header);
+    assert_eq!(classified[3].0, DiffLineKind::Header);
+    assert_eq!(classified[4].0, DiffLineKind::Hunk);
+    assert_eq!(classified[5], (DiffLineKind::Del, "--- old sql comment"));
+    assert_eq!(classified[6], (DiffLineKind::Add, "+++ new marker"));
+    assert_eq!(classified[7].0, DiffLineKind::Context);
+    assert_eq!(
+        tool_diff_counts(&[ToolContent::Diff {
+            path: "schema.sql".into(),
+            old_text: None,
+            new_text: None,
+            unified: Some(diff.into()),
+        }]),
+        (1, 1)
+    );
+
+    // Direct context_percent without token counts (e.g. Kiro, Verre v0.7.13)
+    let pct_usage = ThreadUsage {
+        last_turn: Some(TokenUsage {
+            input: Some(10),
+            cached_input: None,
+            output: None,
+            reasoning: None,
+            context_used: None,
+            context_window: None,
+            context_percent: Some(42),
+        }),
+        total: None,
+        rate_limits: vec![],
+    };
+    assert_eq!(
+        context_meter_stats(Some(&pct_usage)),
+        Some(ContextMeterStats {
+            percent: 42,
+            tokens: None,
+        })
+    );
+
+    // Slash commands marked leaves_thread (e.g. Claude /resume, Verre #50) are detected
+    let cmds = vec![
+        SlashCommand {
+            name: "resume".into(),
+            description: Some("Switch session".into()),
+            input_hint: None,
+            native: Some(true),
+            leaves_thread: Some(true),
+        },
+        SlashCommand {
+            name: "compact".into(),
+            description: None,
+            input_hint: None,
+            native: Some(true),
+            leaves_thread: None,
+        },
+    ];
+    assert_eq!(leaving_slash_command("/resume abc", &cmds), Some("resume"));
+    assert_eq!(leaving_slash_command("/compact", &cmds), None);
+}
+
+#[test]
+fn verre_v0_8_omitted_tool_calls_turn_meta_timed_out_and_side_answers() {
+    let _guard = LANG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    install_translations();
+    cpui::i18n::set_language("en-US");
+
+    // 1. Omitted tool call stats + subagent detection (Verre v0.8.6)
+    let omitted_call = ToolCall {
+        call_id: "c-omit".into(),
+        kind: ToolKind::Edit,
+        name: Some("edit_file".into()),
+        title: "Edit".into(),
+        status: ToolStatus::Failed,
+        input: None,
+        output: None,
+        content: vec![ToolContent::Omitted {
+            files: vec![ToolFileStats {
+                path: "src/lib.rs".into(),
+                additions: 12,
+                deletions: 4,
+            }],
+            exit_code: Some(1),
+            subagent: false,
+        }],
+        locations: vec![],
+        child_thread_ids: vec![],
+    };
+    assert_eq!(tool_diff_counts(&omitted_call.content), (12, 4));
+    assert!(omitted_body(&omitted_call).is_some());
+    assert!(subagent_items(&omitted_call, 1).is_none());
+
+    let omitted_subagent = ToolCall {
+        content: vec![ToolContent::Omitted {
+            files: vec![],
+            exit_code: None,
+            subagent: true,
+        }],
+        ..omitted_call.clone()
+    };
+    assert_eq!(subagent_items(&omitted_subagent, 1), Some(vec![]));
+
+    // 2. TurnMeta tracks started_at and model/effort changes across turns (Verre v0.8.3)
+    let turn_items = vec![
+        Item {
+            id: "u1".into(),
+            ordinal: 1,
+            ts: Some(1_700_000_000_000),
+            turn_id: Some("t1".into()),
+            kind: ItemKind::UserMessage {
+                content: vec![ContentBlock::Text { text: "hi".into() }],
+            },
+        },
+        Item {
+            id: "e1".into(),
+            ordinal: 2,
+            ts: Some(1_700_000_002_000),
+            turn_id: Some("t1".into()),
+            kind: ItemKind::TurnEnd {
+                stop_reason: StopReason::EndTurn,
+                duration_ms: Some(2000),
+                usage: None,
+                run: TurnRun {
+                    model: Some("sonnet".into()),
+                    effort: Some("medium".into()),
+                    thinking_ms: Some(500),
+                },
+            },
+        },
+        Item {
+            id: "e2".into(),
+            ordinal: 3,
+            ts: Some(1_700_000_010_000),
+            turn_id: Some("t2".into()),
+            kind: ItemKind::TurnEnd {
+                stop_reason: StopReason::EndTurn,
+                duration_ms: Some(3000),
+                usage: None,
+                run: TurnRun {
+                    model: Some("opus".into()),
+                    effort: Some("high".into()),
+                    thinking_ms: Some(1200),
+                },
+            },
+        },
+    ];
+    let meta = compute_turn_meta(&turn_items);
+    assert_eq!(meta["e1"].started_at, Some(1_700_000_000_000));
+    assert!(!meta["e1"].changed);
+    assert_eq!(meta["e2"].started_at, Some(1_700_000_007_000));
+    assert!(meta["e2"].changed);
+
+    // 3. Timeline renders omitted tool call (emitting LoadToolItem on expand) and TimedOut request
+    let tl = verre_client::ThreadTimeline::from_open(ThreadOpenResult {
+        thread: ThreadSummary {
+            id: "claude:v08".into(),
+            agent_id: "claude".into(),
+            native_id: "v08".into(),
+            title: "v0.8 features".into(),
+            preview: None,
+            cwd: Some("/work".into()),
+            created_at: None,
+            updated_at: 100,
+            source: ThreadSource::Verre,
+            origin: None,
+            status: ThreadStatus::Idle,
+            open_question: false,
+            live: false,
+            resumable: true,
+            parent: None,
+            child_count: 0,
+            model: None,
+            archived: false,
+            pinned: false,
+            internal: false,
+            unseen_failure_id: None,
+        },
+        items: vec![
+            Item {
+                id: "omit-1".into(),
+                ordinal: 1,
+                ts: Some(1_700_000_001_000),
+                turn_id: Some("t1".into()),
+                kind: ItemKind::ToolCall(omitted_call),
+            },
+            Item {
+                id: "req-to".into(),
+                ordinal: 2,
+                ts: Some(1_700_000_002_000),
+                turn_id: Some("t1".into()),
+                kind: ItemKind::Request(InteractionRequest {
+                    request_id: "r1".into(),
+                    call_id: None,
+                    title: "Delete wide path".into(),
+                    detail: None,
+                    body: RequestBody::Permission { options: vec![] },
+                    resolution: Some(RequestResolution::TimedOut),
+                    blocking: true,
+                    expires_at: None,
+                }),
+            },
+        ],
+        has_more: false,
+        seq: 2,
+        options: vec![],
+        commands: vec![],
+        usage: ThreadUsage::default(),
+        queue: vec![],
+        side_answers: vec![SideAnswer {
+            id: "sa-1".into(),
+            ts: 1_700_000_003_000,
+            question: "What does this module do?".into(),
+            answer: "It parses unified diffs.".into(),
+        }],
+    });
+
+    struct V08App {
+        tl: verre_client::ThreadTimeline,
+        drafts: QuestionDrafts,
+        scroll: TimelineScrollState,
+        find: ThreadFindState,
+        drawer: DrawerState,
+        actions: Vec<String>,
+    }
+    impl cpui::App for V08App {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            ui.row().fill().children(|ui| {
+                ui.column().fill().children(|ui| {
+                    if let Some(TimelineAction::LoadToolItem { item_id }) = show_timeline(
+                        ui,
+                        &self.tl,
+                        &[],
+                        &[],
+                        &mut self.drafts,
+                        &mut self.scroll,
+                        &mut self.find,
+                    ) {
+                        self.actions.push(item_id);
+                    }
+                });
+                ui.column().w(340).h_fill().children(|ui| {
+                    let _ = show_drawer(
+                        ui,
+                        &mut self.drawer,
+                        Some("/work"),
+                        Some(&self.tl.thread.id),
+                        true,
+                        false,
+                        &self.tl.side_answers,
+                    );
+                });
+            });
+        }
+    }
+
+    let mut drafts = QuestionDrafts::default();
+    drafts.expanded_step_groups.insert("omit-1".into());
+    drafts.expanded_steps.insert("omit-1".into());
+    let mut drawer = DrawerState::default();
+    drawer.open_tab(DrawerTab::Side);
+    let mut harness = Harness::with(
+        Setup::new().size(1200, 720),
+        V08App {
+            tl,
+            drafts,
+            scroll: TimelineScrollState::default(),
+            find: ThreadFindState::default(),
+            drawer,
+            actions: vec![],
+        },
+    );
+    harness.frame();
+
+    assert_eq!(harness.app.actions, vec!["omit-1".to_string()]);
+    let labels: Vec<String> = harness
+        .all(Role::Label)
+        .into_iter()
+        .filter_map(|e| e.name().map(ToOwned::to_owned))
+        .collect();
+    assert!(
+        labels.iter().any(|l| l == "Timed out"),
+        "expected Timed out badge, got: {labels:?}"
+    );
+    assert!(
+        labels
+            .iter()
+            .any(|l| l.contains("What does this module do?")),
+        "expected persisted side answer question in Side drawer, got: {labels:?}"
+    );
+    assert!(
+        labels
+            .iter()
+            .any(|l| l.contains("Each side question starts separately")),
+        "expected side-separate hint when side_question_history is false, got: {labels:?}"
+    );
+
+    // 4. Git status keeps previous snapshot and surfaces error banner on failed refresh (Verre #41)
+    let mut git_drawer = DrawerState::default();
+    git_drawer.apply_git_status(
+        "/work".into(),
+        Ok(GitStatusResult {
+            is_repo: true,
+            root: Some("/work".into()),
+            branch: Some("main".into()),
+            dirty: false,
+            files: vec![],
+        }),
+    );
+    git_drawer.apply_git_status("/work".into(), Err("git status timed out".into()));
+    assert!(matches!(git_drawer.git_status, Some(Ok(_))));
+    assert_eq!(
+        git_drawer.git_status_error.as_deref(),
+        Some("git status timed out")
     );
 }

@@ -43,6 +43,8 @@ pub enum ErrorCode {
     /// Processes started by the thread are still running; retry with `force` to end them.
     BackgroundWork,
     DeliveryUnknown,
+    /// The user took the message back before it reached the agent.
+    Cancelled,
     Internal,
 }
 
@@ -114,7 +116,16 @@ pub enum ServerEvent {
     /// Local desktop shell request to focus a specific thread (e.g. notification click). Only
     /// local clients receive it; paired devices stay where they are.
     #[serde(rename = "app.navigate")]
-    AppNavigate { thread_id: String },
+    AppNavigate {
+        thread_id: String,
+        /// The saved host the thread lives on; missing for a thread of this machine.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        host_id: Option<String>,
+    },
+    /// The saved hosts changed. Only local clients receive it.
+    #[serde(rename = "hosts.updated")]
+    HostsUpdated { hosts: Vec<SavedHost> },
     /// Download and install progress for the on-demand local voice engine.
     #[serde(rename = "voice.progress")]
     VoiceProgress {
@@ -205,6 +216,9 @@ pub struct AppInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub index_error: Option<String>,
+    /// This copy of Verre can replace itself with a newer signed release, so `autoUpdate` works.
+    #[serde(default)]
+    pub self_update: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -387,6 +401,9 @@ pub struct ThreadOpenParams {
     pub thread_id: String,
     /// How many of the newest items to return. Default 200.
     pub limit: Option<u32>,
+    /// Leave out the bodies of finished tool calls (`ToolContent::Omitted`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collapsed: Option<bool>,
 }
 
 /// Opening a thread also subscribes the connection to its `thread.event`s after `seq`.
@@ -405,6 +422,9 @@ pub struct ThreadOpenResult {
     pub usage: ThreadUsage,
     #[serde(default)]
     pub queue: Vec<QueuedMessage>,
+    /// Oldest first.
+    #[serde(default)]
+    pub side_answers: Vec<SideAnswer>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -436,6 +456,9 @@ pub struct ThreadItemsParams {
     #[ts(optional, type = "number")]
     pub after: Option<u64>,
     pub limit: Option<u32>,
+    /// Leave out the bodies of finished tool calls (`ToolContent::Omitted`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collapsed: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -444,6 +467,21 @@ pub struct ThreadItemsParams {
 pub struct ThreadItemsResult {
     pub items: Vec<Item>,
     pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ThreadItemParams {
+    pub thread_id: String,
+    pub item_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ThreadItemResult {
+    pub item: Item,
 }
 
 /// Find within one thread, including history the client has not loaded.
@@ -534,6 +572,22 @@ pub struct ThreadSendParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub recover_only: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ThreadCancelSendParams {
+    /// The `clientMessageId` of a `threads.start` or `threads.send` still waiting for its answer.
+    pub client_message_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ThreadCancelSendResult {
+    /// False when the message already went to the agent or no such request is waiting.
+    pub cancelled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -832,6 +886,13 @@ pub struct WorktreeInfo {
     pub is_main: bool,
     pub is_current: bool,
     pub detached: bool,
+    // False when the folder is gone while Git still has it registered.
+    #[serde(default = "default_worktree_exists")]
+    pub exists: bool,
+}
+
+fn default_worktree_exists() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -915,6 +976,8 @@ pub struct NotifyParams {
     pub title: String,
     pub body: String,
     pub thread_id: Option<String>,
+    /// The saved host `thread_id` lives on; missing for a thread of this machine.
+    pub host_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1258,6 +1321,20 @@ pub struct VoiceCleanupResult {
     pub fallback_reason: Option<String>,
 }
 
+// --- attachments -------------------------------------------------------------------------------
+
+/// An image kept for a draft of the device that added it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Attachment {
+    /// Sent as the `uri` of an image block, `verre-attachment:<id>`.
+    pub id: String,
+    pub mime_type: String,
+    #[ts(type = "number")]
+    pub size_bytes: u64,
+}
+
 // --- storage -----------------------------------------------------------------------------------
 
 /// A folder Verre writes to on the machine running the core.
@@ -1297,6 +1374,8 @@ pub enum StoragePartKind {
     Index,
     /// Recent wire logs and Verre's own log, kept for a week within a size limit.
     Diagnostics,
+    /// Images attached to drafts that have not been sent.
+    Attachments,
     /// The desktop window's web storage and cache.
     Browser,
     /// Settings, pairings and the rest.
@@ -1354,6 +1433,14 @@ pub struct Settings {
     /// for a short title in an isolated side request and save it as the session's own name.
     /// Each title is one extra model request on the user's account, so it is off by default.
     pub auto_title: bool,
+    /// Installs new releases of Verre by itself while nobody is using it. Works only where
+    /// `AppInfo.selfUpdate` is true.
+    pub auto_update: bool,
+}
+
+#[test]
+fn automatic_updates_default_off() {
+    assert!(!serde_json::from_str::<Settings>("{}").unwrap().auto_update);
 }
 
 #[test]
@@ -1380,6 +1467,7 @@ impl Default for Settings {
             notifications: NotificationSettings::default(),
             voice: VoiceSettings::default(),
             auto_title: false,
+            auto_update: false,
         }
     }
 }
@@ -1509,4 +1597,81 @@ pub struct Pairing {
 #[ts(export)]
 pub struct RemoteRevokeParams {
     pub device_id: String,
+}
+
+// --- other hosts -------------------------------------------------------------------------------
+
+/// Another machine running Verre that this one is paired with. Local clients reach it through
+/// `/api/hosts/{id}/...`; its session never leaves the core.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SavedHost {
+    pub id: String,
+    pub name: String,
+    /// HTTPS origin, e.g. `https://host.tailnet.ts.net:8443`.
+    pub address: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HostsResult {
+    pub hosts: Vec<SavedHost>,
+}
+
+/// Pairs with a host using a code it issued. Pairing again with the address of a saved host
+/// replaces its session and keeps its id and name.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HostAddParams {
+    pub address: String,
+    pub code: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HostRenameParams {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HostIdParams {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HostRemoveResult {
+    /// The host confirmed that this pairing is gone. Otherwise it still lists this machine and
+    /// the pairing has to be revoked there.
+    pub revoked: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum HostState {
+    Ready,
+    /// The host no longer accepts this pairing.
+    Unpaired,
+    Offline,
+    /// The host runs a Verre version this one cannot control.
+    Incompatible,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HostCheck {
+    pub state: HostState,
+    pub version: Option<String>,
+    /// Why the host could not be reached.
+    pub message: Option<String>,
 }

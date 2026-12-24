@@ -807,11 +807,60 @@ pub fn render_markdown(ui: &mut Ui<'_>, text: &str) {
     });
 }
 
+/// Classifies each line in a unified diff without mistaking changed lines starting with
+/// `+++` or `---` inside a hunk for file headers (matching Verre commit b861274).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffLineKind {
+    Header,
+    Hunk,
+    Add,
+    Del,
+    Context,
+}
+
+pub fn classify_unified_diff_lines(diff_text: &str) -> Vec<(DiffLineKind, &str)> {
+    let lines: Vec<&str> = diff_text.lines().collect();
+    let has_hunk = lines.iter().any(|l| l.starts_with("@@"));
+    let mut in_hunk = false;
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        if !has_hunk {
+            let kind = if line.starts_with('+') {
+                DiffLineKind::Add
+            } else if line.starts_with('-') {
+                DiffLineKind::Del
+            } else {
+                DiffLineKind::Context
+            };
+            out.push((kind, line));
+            continue;
+        }
+        if line.starts_with("diff --git") {
+            in_hunk = false;
+            out.push((DiffLineKind::Header, line));
+        } else if line.starts_with("@@") {
+            in_hunk = true;
+            out.push((DiffLineKind::Hunk, line));
+        } else if !in_hunk
+            && (line.starts_with("--- ") || line.starts_with("+++ ") || line.starts_with("index "))
+        {
+            out.push((DiffLineKind::Header, line));
+        } else if line.starts_with('+') {
+            out.push((DiffLineKind::Add, line));
+        } else if line.starts_with('-') {
+            out.push((DiffLineKind::Del, line));
+        } else {
+            out.push((DiffLineKind::Context, line));
+        }
+    }
+    out
+}
+
 /// Renders a colorized unified diff block (read-only).
 pub fn render_unified_diff(ui: &mut Ui<'_>, diff_text: &str) {
     let theme = ui.theme();
     let sem = semantics(&theme);
-    let lines: Vec<&str> = diff_text.lines().collect();
+    let classified = classify_unified_diff_lines(diff_text);
 
     ui.column()
         .w_fill()
@@ -820,29 +869,28 @@ pub fn render_unified_diff(ui: &mut Ui<'_>, diff_text: &str) {
         .rounded_md()
         .py(4)
         .children(|ui| {
-            for (i, line) in lines.iter().take(600).enumerate() {
+            for (i, (kind, line)) in classified.iter().take(600).enumerate() {
                 ui.key(i, |ui| {
-                    let (bg, fg) = if line.starts_with("+++") || line.starts_with("---") {
-                        (theme.muted, theme.muted_foreground)
-                    } else if line.starts_with("@@") {
-                        (sem.diff_hunk_bg, sem.diff_hunk_fg)
-                    } else if line.starts_with('+') {
-                        (sem.diff_add_bg, sem.diff_add_fg)
-                    } else if line.starts_with('-') {
-                        (sem.diff_del_bg, sem.diff_del_fg)
-                    } else {
-                        (sem.code_bg, theme.foreground)
+                    let (bg, fg) = match kind {
+                        DiffLineKind::Header => (theme.muted, theme.muted_foreground),
+                        DiffLineKind::Hunk => (sem.diff_hunk_bg, sem.diff_hunk_fg),
+                        DiffLineKind::Add => (sem.diff_add_bg, sem.diff_add_fg),
+                        DiffLineKind::Del => (sem.diff_del_bg, sem.diff_del_fg),
+                        DiffLineKind::Context => (sem.code_bg, theme.foreground),
                     };
                     ui.row().w_fill().px(10).py(1).bg(bg).children(|ui| {
                         ui.text(*line).mono().text_sm().text_color(fg).selectable();
                     });
                 });
             }
-            if lines.len() > 600 {
+            if classified.len() > 600 {
                 ui.row().w_fill().px(10).py(6).children(|ui| {
-                    ui.text(t!("timeline-diff-truncated", count = lines.len() - 600))
-                        .text_sm()
-                        .muted();
+                    ui.text(t!(
+                        "timeline-diff-truncated",
+                        count = classified.len() - 600
+                    ))
+                    .text_sm()
+                    .muted();
                 });
             }
         });

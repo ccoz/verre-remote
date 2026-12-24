@@ -25,6 +25,9 @@ pub enum SidebarAction {
     ToggleProjectCollapsed(String),
     TogglePinThread(String, bool),
     ToggleArchiveThread(String, bool),
+    ToggleUnreadThread(String, bool),
+    AttachThread(String),
+    CopyThreadMarkdown(String),
     DeleteThread(Box<ThreadSummary>),
     TogglePinProject(String, bool),
     ArchiveProjectThreads(String),
@@ -41,6 +44,8 @@ pub struct SidebarView<'a> {
     pub quick_chat_dirs: &'a [String],
     pub collapsed_projects: &'a HashSet<String>,
     pub threads: &'a [ThreadSummary],
+    pub unread_threads: &'a HashSet<String>,
+    pub attaching_threads: &'a HashSet<String>,
     pub active_thread_id: Option<&'a str>,
     pub search_open: &'a mut bool,
     pub search_query: &'a mut String,
@@ -186,6 +191,8 @@ pub fn show_sidebar(ui: &mut Ui<'_>, view: SidebarView<'_>) -> Option<SidebarAct
                                 ui,
                                 &hit.thread,
                                 view.active_thread_id == Some(hit.thread.id.as_str()),
+                                view.unread_threads.contains(&hit.thread.id),
+                                view.attaching_threads.contains(&hit.thread.id),
                                 now,
                                 Some(&strip_mark_tags(&hit.snippet)),
                                 view.agents,
@@ -290,6 +297,8 @@ pub fn show_sidebar(ui: &mut Ui<'_>, view: SidebarView<'_>) -> Option<SidebarAct
                             ui,
                             th,
                             view.active_thread_id == Some(th.id.as_str()),
+                            view.unread_threads.contains(&th.id),
+                            view.attaching_threads.contains(&th.id),
                             now,
                             None,
                             view.agents,
@@ -467,6 +476,8 @@ pub fn show_sidebar(ui: &mut Ui<'_>, view: SidebarView<'_>) -> Option<SidebarAct
                                             ui,
                                             th,
                                             view.active_thread_id == Some(th.id.as_str()),
+                                            view.unread_threads.contains(&th.id),
+                                            view.attaching_threads.contains(&th.id),
                                             now,
                                             None,
                                             view.agents,
@@ -528,6 +539,8 @@ pub fn show_sidebar(ui: &mut Ui<'_>, view: SidebarView<'_>) -> Option<SidebarAct
                                 ui,
                                 th,
                                 view.active_thread_id == Some(th.id.as_str()),
+                                view.unread_threads.contains(&th.id),
+                                view.attaching_threads.contains(&th.id),
                                 now,
                                 None,
                                 view.agents,
@@ -714,10 +727,13 @@ pub fn show_sidebar(ui: &mut Ui<'_>, view: SidebarView<'_>) -> Option<SidebarAct
     action
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_thread_row(
     ui: &mut Ui<'_>,
     thread: &ThreadSummary,
     selected: bool,
+    unread: bool,
+    attaching: bool,
     now: i64,
     snippet: Option<&str>,
     agents: &[AgentInfo],
@@ -730,6 +746,7 @@ fn render_thread_row(
     } else {
         sem.sidebar_bg
     };
+    let needs_input = thread.status == ThreadStatus::AwaitingInput || thread.open_question;
 
     let (_, resp) = ui
         .column()
@@ -749,29 +766,33 @@ fn render_thread_row(
         .children_with_response(|ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 // Status indicator or crisp colored agent mark (exact Verre sidebar style)
-                match thread.status {
-                    ThreadStatus::Running => {
-                        ui.spinner().size(14);
-                    }
-                    ThreadStatus::AwaitingInput => {
-                        ui.icon(IconName::Warning)
-                            .size(14)
-                            .text_color(theme.warning);
-                    }
-                    ThreadStatus::Error => {
-                        ui.icon(IconName::Alert).size(14).text_color(theme.danger);
-                    }
-                    ThreadStatus::Idle => {
-                        draw_agent_badge(ui, &thread.agent_id, 15.0);
-                    }
+                if attaching || thread.status == ThreadStatus::Running {
+                    ui.spinner().size(14);
+                } else if needs_input {
+                    ui.icon(IconName::Warning)
+                        .size(14)
+                        .text_color(theme.warning);
+                } else if thread.status == ThreadStatus::Error {
+                    ui.icon(IconName::Alert).size(14).text_color(theme.danger);
+                } else {
+                    draw_agent_badge(ui, &thread.agent_id, 15.0);
                 }
 
                 if thread.title.trim().is_empty() {
                     ui.text(t!("sidebar-untitled")).truncate().w_fill();
-                } else if selected {
+                } else if selected || unread {
                     ui.text(&thread.title).font_medium().truncate().w_fill();
                 } else {
                     ui.text(&thread.title).truncate().w_fill();
+                }
+
+                if unread && !needs_input && thread.status == ThreadStatus::Idle {
+                    ui.row()
+                        .w(6)
+                        .h(6)
+                        .rounded_full()
+                        .bg(theme.accent)
+                        .children(|_| {});
                 }
 
                 ui.text(format_relative_time(thread.updated_at, now))
@@ -791,6 +812,28 @@ fn render_thread_row(
     };
 
     ui.context_menu(&resp).children(|ui| {
+        if !thread.archived {
+            let unread_label = if unread {
+                t!("thread-mark-read")
+            } else {
+                t!("thread-mark-unread")
+            };
+            if ui
+                .menu_item(unread_label)
+                .icon(if unread {
+                    IconName::Check
+                } else {
+                    IconName::Circle
+                })
+                .clicked()
+            {
+                row_action = Some(SidebarAction::ToggleUnreadThread(
+                    thread.id.clone(),
+                    !unread,
+                ));
+            }
+        }
+
         let pin_label = if thread.pinned {
             t!("header-unpin")
         } else {
@@ -827,7 +870,30 @@ fn render_thread_row(
             ));
         }
 
+        if !thread.live && thread.resumable && !thread.archived {
+            let label = if attaching {
+                t!("thread-resuming-session")
+            } else {
+                t!("thread-resume-session")
+            };
+            if ui
+                .menu_item(label)
+                .icon(IconName::Play)
+                .disabled(attaching)
+                .clicked()
+            {
+                row_action = Some(SidebarAction::AttachThread(thread.id.clone()));
+            }
+        }
+
         ui.menu_separator();
+        if ui
+            .menu_item(t!("thread-copy-markdown"))
+            .icon(IconName::Copy)
+            .clicked()
+        {
+            row_action = Some(SidebarAction::CopyThreadMarkdown(thread.id.clone()));
+        }
         if ui
             .menu_item(t!("thread-copy-id"))
             .icon(IconName::Copy)

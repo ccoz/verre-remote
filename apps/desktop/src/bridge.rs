@@ -65,13 +65,31 @@ pub enum BridgeEvent {
     ThreadStarted {
         host_id: String,
         client_message_id: String,
+        cancelled: bool,
         result: Result<ThreadSummary, String>,
     },
     SendFinished {
         host_id: String,
         thread_id: String,
         client_message_id: String,
+        cancelled: bool,
         result: Result<(), String>,
+    },
+    ThreadItemFinished {
+        item_id: String,
+        error: Option<String>,
+    },
+    ThreadAttached {
+        thread_id: String,
+        result: Result<(), String>,
+    },
+    QueuedRestored {
+        thread_id: String,
+        content: Vec<ContentBlock>,
+    },
+    CopyToClipboard {
+        text: String,
+        toast: String,
     },
     ThreadForked {
         host_id: String,
@@ -517,6 +535,99 @@ impl ClientBridge {
         });
     }
 
+    pub fn fetch_thread_item(&self, thread_id: String, item_id: String) {
+        let Some((_, client)) = self.current_client() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime.spawn(async move {
+            let error = client
+                .threads_item(thread_id.clone(), item_id.clone())
+                .await
+                .err()
+                .map(|err| err.to_string());
+            emit_with(
+                &tx,
+                &waker,
+                BridgeEvent::ThreadItemFinished { item_id, error },
+            );
+        });
+    }
+
+    pub fn attach_thread(&self, thread_id: String) {
+        let Some((_, client)) = self.current_client() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .threads_attach(thread_id.clone())
+                .await
+                .map_err(|e| e.to_string());
+            emit_with(
+                &tx,
+                &waker,
+                BridgeEvent::ThreadAttached { thread_id, result },
+            );
+        });
+    }
+
+    pub fn clear_side_answers(&self, thread_id: String) {
+        let Some((_, client)) = self.current_client() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime.spawn(async move {
+            if let Err(err) = client.threads_clear_side_answers(thread_id).await {
+                emit_with(
+                    &tx,
+                    &waker,
+                    BridgeEvent::ActionNotice {
+                        tone_danger: true,
+                        message: format!("Could not clear side answers: {err}"),
+                    },
+                );
+            }
+        });
+    }
+
+    pub fn copy_thread_markdown(&self, thread_id: String, agent_name: String, toast: String) {
+        let Some((_, client)) = self.current_client() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime.spawn(async move {
+            match client
+                .threads_open_with_options(thread_id, Some(500), Some(false))
+                .await
+            {
+                Ok(open) => {
+                    let tl = ThreadTimeline::from_open(open);
+                    let md = crate::ui::timeline::format_thread_as_markdown(&tl, &agent_name);
+                    emit_with(
+                        &tx,
+                        &waker,
+                        BridgeEvent::CopyToClipboard { text: md, toast },
+                    );
+                }
+                Err(err) => {
+                    emit_with(
+                        &tx,
+                        &waker,
+                        BridgeEvent::ActionNotice {
+                            tone_danger: true,
+                            message: format!("Could not copy conversation: {err}"),
+                        },
+                    );
+                }
+            }
+        });
+    }
+
     pub fn start_thread(
         &self,
         agent_id: String,
@@ -535,7 +646,7 @@ impl ClientBridge {
         let waker = self.waker.clone();
         let id_copy = client_message_id.clone();
         self.runtime.spawn(async move {
-            let result = client
+            let res = client
                 .threads_start(ThreadStartParams {
                     agent_id,
                     cwd,
@@ -544,14 +655,16 @@ impl ClientBridge {
                     client_message_id: Some(id_copy.clone()),
                     recover_only: recover_only.then_some(true),
                 })
-                .await
-                .map_err(|e| e.to_string());
+                .await;
+            let cancelled = matches!(res, Err(ClientError::Cancelled(_)));
+            let result = res.map_err(|e| e.to_string());
             emit_with(
                 &tx,
                 &waker,
                 BridgeEvent::ThreadStarted {
                     host_id,
                     client_message_id: id_copy,
+                    cancelled,
                     result,
                 },
             );
@@ -576,15 +689,16 @@ impl ClientBridge {
         let id_copy = client_message_id.clone();
         let tid_copy = thread_id.clone();
         self.runtime.spawn(async move {
-            let result = client
+            let res = client
                 .threads_send(ThreadSendParams {
                     thread_id: tid_copy.clone(),
                     content,
                     client_message_id: Some(id_copy.clone()),
                     recover_only: recover_only.then_some(true),
                 })
-                .await
-                .map_err(|e| e.to_string());
+                .await;
+            let cancelled = matches!(res, Err(ClientError::Cancelled(_)));
+            let result = res.map_err(|e| e.to_string());
             emit_with(
                 &tx,
                 &waker,
@@ -592,6 +706,7 @@ impl ClientBridge {
                     host_id,
                     thread_id: tid_copy,
                     client_message_id: id_copy,
+                    cancelled,
                     result,
                 },
             );
@@ -599,13 +714,52 @@ impl ClientBridge {
         client_message_id
     }
 
-    pub fn interrupt_thread(&self, thread_id: String) {
+    pub fn cancel_send(&self, client_message_id: String) {
         let Some((_, client)) = self.current_client() else {
             return;
         };
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         self.runtime.spawn(async move {
+            if let Err(err) = client.threads_cancel_send(client_message_id).await {
+                emit_with(
+                    &tx,
+                    &waker,
+                    BridgeEvent::ActionNotice {
+                        tone_danger: true,
+                        message: format!("Could not cancel send: {err}"),
+                    },
+                );
+            }
+        });
+    }
+
+    /// Returns any queued messages to the composer before stopping the turn (matches Verre #43).
+    pub fn interrupt_thread(&self, thread_id: String, queued_ids: Vec<String>) {
+        let Some((_, client)) = self.current_client() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime.spawn(async move {
+            let mut restored: Vec<ContentBlock> = Vec::new();
+            for qid in queued_ids {
+                if let Ok(res) = client.threads_cancel_queued(thread_id.clone(), qid).await {
+                    if let Some(cancelled) = res.cancelled {
+                        restored.extend(cancelled.content);
+                    }
+                }
+            }
+            if !restored.is_empty() {
+                emit_with(
+                    &tx,
+                    &waker,
+                    BridgeEvent::QueuedRestored {
+                        thread_id: thread_id.clone(),
+                        content: restored,
+                    },
+                );
+            }
             if let Err(err) = client.threads_interrupt(thread_id).await {
                 emit_with(
                     &tx,
@@ -626,15 +780,34 @@ impl ClientBridge {
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         self.runtime.spawn(async move {
-            if let Err(err) = client.threads_cancel_queued(thread_id, queue_id).await {
-                emit_with(
-                    &tx,
-                    &waker,
-                    BridgeEvent::ActionNotice {
-                        tone_danger: true,
-                        message: format!("Cancel queued message failed: {err}"),
-                    },
-                );
+            match client
+                .threads_cancel_queued(thread_id.clone(), queue_id)
+                .await
+            {
+                Ok(res) => {
+                    if let Some(cancelled) = res.cancelled {
+                        if !cancelled.content.is_empty() {
+                            emit_with(
+                                &tx,
+                                &waker,
+                                BridgeEvent::QueuedRestored {
+                                    thread_id,
+                                    content: cancelled.content,
+                                },
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    emit_with(
+                        &tx,
+                        &waker,
+                        BridgeEvent::ActionNotice {
+                            tone_danger: true,
+                            message: format!("Cancel queued message failed: {err}"),
+                        },
+                    );
+                }
             }
         });
     }

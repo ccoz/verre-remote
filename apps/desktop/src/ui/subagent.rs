@@ -1,4 +1,25 @@
-use verre_proto::{Item, ItemKind, ToolCall, ToolStatus};
+use verre_proto::{Item, ItemKind, ToolCall, ToolContent, ToolStatus};
+
+/// Summary left on a collapsed tool call whose full body was omitted from a history page.
+pub struct OmittedBody {
+    pub exit_code: Option<i32>,
+    pub subagent: bool,
+}
+
+/// Returns the omitted-body summary if `call` had its finished output left out by the host.
+pub fn omitted_body(call: &ToolCall) -> Option<OmittedBody> {
+    match call.content.first()? {
+        ToolContent::Omitted {
+            exit_code,
+            subagent,
+            ..
+        } => Some(OmittedBody {
+            exit_code: *exit_code,
+            subagent: *subagent,
+        }),
+        _ => None,
+    }
+}
 
 fn is_shown(item: &Item) -> bool {
     match &item.kind {
@@ -15,8 +36,11 @@ fn is_shown(item: &Item) -> bool {
 /// child thread.
 ///
 /// Returns `None` when the call is not such a subagent; returns `Some(vec![])` when it has
-/// `subagentItems` but none of them are user-visible yet.
+/// `subagentItems` but none of them are user-visible yet (or its body was omitted).
 pub fn subagent_items(call: &ToolCall, call_ordinal: u64) -> Option<Vec<Item>> {
+    if let Some(omitted) = omitted_body(call) {
+        return omitted.subagent.then(Vec::new);
+    }
     let output = call.output.as_ref()?.as_object()?;
     let nested = output.get("subagentItems")?.as_array()?;
     if nested.is_empty() {

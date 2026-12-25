@@ -383,3 +383,4 @@ usage-reset-done = 已重置
 usage-updated-now = 刚刚更新
 usage-updated-ago = { $time } 前更新
 usage-routed-via = 通过 { $provider }
+usage-current-model = 当前模型

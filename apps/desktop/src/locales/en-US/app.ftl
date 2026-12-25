@@ -383,3 +383,4 @@ usage-reset-done = Reset
 usage-updated-now = Updated just now
 usage-updated-ago = Updated { $time } ago
 usage-routed-via = via { $provider }
+usage-current-model = Current

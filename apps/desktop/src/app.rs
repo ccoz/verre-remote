@@ -9,8 +9,8 @@ use cpui_notify::{Notification, Notifications};
 use verre_client::{AlertKind, ConnectionState, ThreadTimeline};
 use verre_proto::{
     rpc::{AppInfo, BadgeParams, BadgeTone, RewindFilesResult, SearchHit},
-    AgentInfo, ConfigOption, ContentBlock, Project, RateLimit, SlashCommand, ThreadStatus,
-    ThreadSummary,
+    AgentInfo, ConfigOption, ContentBlock, ItemKind, Project, RateLimit, SlashCommand,
+    ThreadStatus, ThreadSummary,
 };
 
 use crate::{
@@ -1830,6 +1830,23 @@ impl VerreRemoteApp {
                         };
                         let connected =
                             matches!(self.connection, ConnectionState::Connected { .. });
+                        let active_model = timeline
+                            .thread
+                            .model
+                            .as_deref()
+                            .filter(|m| !m.trim().is_empty())
+                            .or_else(|| {
+                                timeline
+                                    .items
+                                    .iter()
+                                    .rev()
+                                    .find_map(|item| match &item.kind {
+                                        ItemKind::TurnEnd { run, .. } => {
+                                            run.model.as_deref().filter(|m| !m.trim().is_empty())
+                                        }
+                                        _ => None,
+                                    })
+                            });
                         let comp_action = show_composer(
                             ui,
                             ComposerView {
@@ -1845,6 +1862,7 @@ impl VerreRemoteApp {
                                 queue: &timeline.queue,
                                 usage: Some(&timeline.usage),
                                 rate_limits,
+                                active_model,
                                 has_cwd: timeline.thread.cwd.is_some(),
                                 new_thread: None,
                             },
@@ -2019,6 +2037,7 @@ impl VerreRemoteApp {
                         queue: &[],
                         usage: None,
                         rate_limits: &rate_limits,
+                        active_model: None,
                         has_cwd: effective_cwd.is_some(),
                         new_thread: Some(NewThreadComposerControls {
                             agents: &picker_agents,

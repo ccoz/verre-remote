@@ -180,6 +180,7 @@ pub struct ComposerView<'a> {
     pub queue: &'a [QueuedMessage],
     pub usage: Option<&'a ThreadUsage>,
     pub rate_limits: &'a [RateLimit],
+    pub active_model: Option<&'a str>,
     pub has_cwd: bool,
     pub new_thread: Option<NewThreadComposerControls<'a>>,
 }
@@ -530,9 +531,9 @@ fn parse_word_or_number(s: &str) -> Option<u32> {
 }
 
 /// The two most constrained rate-limit windows, preserved in the order reported by the agent.
-fn headline_limits(limits: &[RateLimit]) -> Vec<&RateLimit> {
+fn headline_limits<'a>(limits: &[&'a RateLimit]) -> Vec<&'a RateLimit> {
     if limits.len() <= 2 {
-        return limits.iter().collect();
+        return limits.to_vec();
     }
     let mut ranked: Vec<(usize, f64)> = limits
         .iter()
@@ -542,7 +543,165 @@ fn headline_limits(limits: &[RateLimit]) -> Vec<&RateLimit> {
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
     let mut keep: Vec<usize> = ranked.into_iter().take(2).map(|(i, _)| i).collect();
     keep.sort_unstable();
-    keep.into_iter().map(|i| &limits[i]).collect()
+    keep.into_iter().map(|i| limits[i]).collect()
+}
+
+const MODEL_TIER_TOKENS: &[&str] = &[
+    "pro", "flash", "lite", "ultra", "opus", "sonnet", "haiku", "spark", "mini",
+];
+
+fn tokenize_model_text(text: &str) -> Vec<String> {
+    text.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn extract_model_families(text: &str) -> HashSet<&'static str> {
+    let mut families = HashSet::new();
+    for tok in tokenize_model_text(text) {
+        if tok == "gemini" || tok.starts_with("gemini") {
+            families.insert("gemini");
+        } else if tok == "claude"
+            || tok.starts_with("claude")
+            || matches!(tok.as_str(), "opus" | "sonnet" | "haiku")
+        {
+            families.insert("claude");
+        } else if tok == "gpt"
+            || tok.starts_with("gpt")
+            || matches!(tok.as_str(), "codex" | "openai" | "o1" | "o3" | "o4")
+        {
+            families.insert("gpt");
+        } else if tok == "deepseek" {
+            families.insert("deepseek");
+        } else if tok == "qwen" {
+            families.insert("qwen");
+        } else if matches!(tok.as_str(), "kimi" | "moonshot") {
+            families.insert("kimi");
+        } else if matches!(tok.as_str(), "glm" | "zhipu") {
+            families.insert("glm");
+        } else if tok == "minimax" {
+            families.insert("minimax");
+        } else if tok == "llama" {
+            families.insert("llama");
+        } else if tok == "mistral" {
+            families.insert("mistral");
+        } else if tok == "grok" {
+            families.insert("grok");
+        }
+    }
+    families
+}
+
+fn extract_model_tiers(text: &str) -> HashSet<String> {
+    tokenize_model_text(text)
+        .into_iter()
+        .filter(|tok| MODEL_TIER_TOKENS.contains(&tok.as_str()))
+        .collect()
+}
+
+/// Resolves the active session's model name/value string for filtering inline rate-limit chips.
+pub fn resolve_active_model_text(
+    options: &[ConfigOption],
+    selected_overrides: Option<&BTreeMap<String, String>>,
+    fallback_model: Option<&str>,
+) -> Option<String> {
+    if let Some(model_opt) = options.iter().find(|o| o.category == ConfigCategory::Model) {
+        let cur_val = selected_overrides
+            .and_then(|m| m.get(&model_opt.id))
+            .map(String::as_str)
+            .unwrap_or(model_opt.current_value.as_str());
+        let choice_name = model_opt
+            .choices
+            .iter()
+            .find(|c| c.value == cur_val)
+            .map(|c| c.name.as_str());
+        let combined = match (choice_name, (!cur_val.trim().is_empty()).then_some(cur_val)) {
+            (Some(name), Some(val)) if name != val => format!("{name} {val}"),
+            (Some(name), _) => name.to_owned(),
+            (None, Some(val)) => val.to_owned(),
+            (None, None) => String::new(),
+        };
+        let trimmed = combined.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    fallback_model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Filters rate-limit buckets to those relevant to the active session's model family (e.g. Gemini),
+/// falling back to all limits when limits are model-agnostic or no bucket matches.
+pub fn filter_limits_for_model<'a>(
+    limits: &'a [RateLimit],
+    active_model: Option<&str>,
+) -> Vec<&'a RateLimit> {
+    if limits.len() <= 1 {
+        return limits.iter().collect();
+    }
+    let Some(model) = active_model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return limits.iter().collect();
+    };
+    let active_families = extract_model_families(model);
+    let active_tiers = extract_model_tiers(model);
+    if active_families.is_empty() && active_tiers.is_empty() {
+        return limits.iter().collect();
+    }
+
+    let annotated: Vec<(&RateLimit, HashSet<&'static str>, HashSet<String>)> = limits
+        .iter()
+        .map(|rl| {
+            let hay = format!("{} {}", rl.label, rl.detail.as_deref().unwrap_or(""));
+            (rl, extract_model_families(&hay), extract_model_tiers(&hay))
+        })
+        .collect();
+    let has_model_tagged = annotated
+        .iter()
+        .any(|(_, fams, tiers)| !fams.is_empty() || !tiers.is_empty());
+    if !has_model_tagged {
+        return limits.iter().collect();
+    }
+
+    let family_matched: Vec<(&RateLimit, HashSet<&'static str>, HashSet<String>)> = annotated
+        .into_iter()
+        .filter(|(_, fams, tiers)| {
+            if !fams.is_empty() {
+                fams.iter().any(|f| active_families.contains(f))
+            } else if !tiers.is_empty() {
+                tiers.iter().any(|t| active_tiers.contains(t))
+            } else {
+                true
+            }
+        })
+        .collect();
+    if family_matched.is_empty() {
+        return limits.iter().collect();
+    }
+
+    let has_tier_match = !active_tiers.is_empty()
+        && family_matched
+            .iter()
+            .any(|(_, _, tiers)| tiers.iter().any(|t| active_tiers.contains(t)));
+    let refined: Vec<&RateLimit> = if has_tier_match {
+        family_matched
+            .iter()
+            .filter(|(_, _, tiers)| {
+                tiers.is_empty() || tiers.iter().any(|t| active_tiers.contains(t))
+            })
+            .map(|(rl, _, _)| *rl)
+            .collect()
+    } else {
+        family_matched.iter().map(|(rl, _, _)| *rl).collect()
+    };
+    if refined.is_empty() {
+        limits.iter().collect()
+    } else {
+        refined
+    }
 }
 
 pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<ComposerAction> {
@@ -1249,10 +1408,23 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
                     || context_stats.is_some()
                     || !view.rate_limits.is_empty()
                 {
+                    let active_model_text = resolve_active_model_text(
+                        view.options,
+                        view.selected_overrides,
+                        view.active_model,
+                    );
+                    let model_filtered =
+                        filter_limits_for_model(view.rate_limits, active_model_text.as_deref());
                     let all_labels: Vec<&str> =
                         view.rate_limits.iter().map(|r| r.label.as_str()).collect();
-                    let shown = headline_limits(view.rate_limits);
+                    let shown = headline_limits(&model_filtered);
                     let hidden_count = view.rate_limits.len().saturating_sub(shown.len());
+                    let filtered_subset = model_filtered.len() < view.rate_limits.len();
+                    let active_limit_labels: HashSet<&str> = if filtered_subset {
+                        model_filtered.iter().map(|r| r.label.as_str()).collect()
+                    } else {
+                        HashSet::new()
+                    };
                     ui.row()
                         .w_fill()
                         .px(4)
@@ -1520,9 +1692,15 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
                                                     for (idx, rl) in
                                                         view.rate_limits.iter().enumerate()
                                                     {
+                                                        let is_current_model = active_limit_labels
+                                                            .contains(rl.label.as_str());
                                                         ui.key(("rl-pop", idx), |ui| {
-                                                            render_rate_limit_detail_row(
-                                                                ui, rl, now, &sem,
+                                                            render_rate_limit_detail_row_with_badge(
+                                                                ui,
+                                                                rl,
+                                                                now,
+                                                                &sem,
+                                                                is_current_model,
                                                             );
                                                         });
                                                     }
@@ -1984,6 +2162,16 @@ pub fn render_rate_limit_detail_row(
     now: i64,
     sem: &SemanticColors,
 ) {
+    render_rate_limit_detail_row_with_badge(ui, rl, now, sem, false);
+}
+
+fn render_rate_limit_detail_row_with_badge(
+    ui: &mut Ui<'_>,
+    rl: &RateLimit,
+    now: i64,
+    sem: &SemanticColors,
+    highlight_current_model: bool,
+) {
     let theme = ui.theme();
     let used = rl.used_percent.clamp(0.0, 100.0);
     let used_int = used.round() as u32;
@@ -2001,6 +2189,20 @@ pub fn render_rate_limit_detail_row(
     ui.column().w_fill().gap(3).children(|ui| {
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             ui.text(&rl.label).text_sm().truncate().w_fill();
+            if highlight_current_model {
+                ui.row()
+                    .px(5)
+                    .py(1)
+                    .rounded(4)
+                    .bg(theme.accent.alpha(0.14))
+                    .items_center()
+                    .children(|ui| {
+                        ui.text(t!("usage-current-model"))
+                            .text_sm()
+                            .font_medium()
+                            .text_color(theme.accent);
+                    });
+            }
             ui.canvas(44, 6).paint(move |p| {
                 let (w, h) = p.size();
                 let bar_h = 3.5;

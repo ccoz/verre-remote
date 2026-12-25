@@ -39,10 +39,10 @@ use crate::{
     ui::{
         agent_icons::parse_svg_path,
         composer::{
-            context_meter_stats, format_tokens, is_danger_choice, leaving_slash_command,
-            partition_options, short_limit_label, show_composer, slash_command_query,
-            unrecognized_slash_command, ComposerAction, ComposerState, ComposerView,
-            ContextMeterStats,
+            context_meter_stats, filter_limits_for_model, format_tokens, is_danger_choice,
+            leaving_slash_command, partition_options, resolve_active_model_text, short_limit_label,
+            show_composer, slash_command_query, unrecognized_slash_command, ComposerAction,
+            ComposerState, ComposerView, ContextMeterStats,
         },
         drawer::{show_drawer, wrap_wire_payload, DrawerState, DrawerTab},
         history_edit::{
@@ -356,6 +356,7 @@ fn composer_enter_sends_and_ctrl_enter_inserts_newline() {
                     queue: &[],
                     usage: None,
                     rate_limits: &[],
+                    active_model: None,
                     has_cwd: false,
                     new_thread: None,
                 },
@@ -1580,6 +1581,7 @@ fn composer_renders_context_percent_meter_and_slash_command_autocomplete() {
                     queue: &[],
                     usage: Some(&self.usage),
                     rate_limits: &self.rate_limits,
+                    active_model: None,
                     has_cwd: true,
                     new_thread: None,
                 },
@@ -3009,5 +3011,158 @@ fn verre_v0_8_omitted_tool_calls_turn_meta_timed_out_and_side_answers() {
     assert_eq!(
         git_drawer.git_status_error.as_deref(),
         Some("git status timed out")
+    );
+}
+
+#[test]
+fn composer_filters_inline_rate_limits_to_active_model_family() {
+    let _guard = LANG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    install_translations();
+    cpui::i18n::set_language("en-US");
+
+    let limits = vec![
+        RateLimit {
+            label: "Gemini Models (7d)".into(),
+            used_percent: 27.0,
+            resets_at: None,
+            detail: None,
+        },
+        RateLimit {
+            label: "Gemini Models (5h)".into(),
+            used_percent: 66.0,
+            resets_at: None,
+            detail: None,
+        },
+        RateLimit {
+            label: "Claude and GPT models (7d)".into(),
+            used_percent: 88.0,
+            resets_at: None,
+            detail: None,
+        },
+        RateLimit {
+            label: "Claude and GPT models (5h)".into(),
+            used_percent: 95.0,
+            resets_at: None,
+            detail: None,
+        },
+    ];
+
+    // Gemini active model keeps only Gemini buckets even when Claude/GPT buckets have higher usage
+    let gemini_only = filter_limits_for_model(&limits, Some("Gemini 3.1 Pro"));
+    let gemini_labels: Vec<&str> = gemini_only.iter().map(|l| l.label.as_str()).collect();
+    assert_eq!(
+        gemini_labels,
+        vec!["Gemini Models (7d)", "Gemini Models (5h)"]
+    );
+
+    // Claude active model keeps only Claude/GPT buckets
+    let claude_only = filter_limits_for_model(&limits, Some("claude-sonnet-4-6"));
+    let claude_labels: Vec<&str> = claude_only.iter().map(|l| l.label.as_str()).collect();
+    assert_eq!(
+        claude_labels,
+        vec!["Claude and GPT models (7d)", "Claude and GPT models (5h)"]
+    );
+
+    // Model-agnostic buckets (like Claude Code 5h/7d) are kept untouched
+    let generic = vec![
+        RateLimit {
+            label: "5h".into(),
+            used_percent: 20.0,
+            resets_at: None,
+            detail: None,
+        },
+        RateLimit {
+            label: "7d".into(),
+            used_percent: 10.0,
+            resets_at: None,
+            detail: None,
+        },
+    ];
+    assert_eq!(
+        filter_limits_for_model(&generic, Some("claude-opus-4-6")).len(),
+        2
+    );
+
+    // Unknown model falls back to all buckets
+    assert_eq!(
+        filter_limits_for_model(&limits, Some("custom-internal-model")).len(),
+        4
+    );
+
+    // Resolving active model prefers Model ConfigOption over fallback
+    let model_opt = ConfigOption {
+        id: "model".into(),
+        name: "Model".into(),
+        description: None,
+        category: ConfigCategory::Model,
+        current_value: "gemini-3.1-pro".into(),
+        choices: vec![ConfigChoice {
+            value: "gemini-3.1-pro".into(),
+            name: "Gemini 3.1 Pro".into(),
+            description: None,
+            group: None,
+            danger: false,
+        }],
+    };
+    let resolved =
+        resolve_active_model_text(std::slice::from_ref(&model_opt), None, Some("claude"));
+    assert_eq!(resolved.as_deref(), Some("Gemini 3.1 Pro gemini-3.1-pro"));
+
+    // Rendering inline composer shows Gemini limits and "+2" for the hidden Claude/GPT limits
+    struct FilteredLimitsApp {
+        state: ComposerState,
+        options: Vec<ConfigOption>,
+        rate_limits: Vec<RateLimit>,
+    }
+    impl cpui::App for FilteredLimitsApp {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            let _ = show_composer(
+                ui,
+                ComposerView {
+                    state: &mut self.state,
+                    agent: None,
+                    status: Some(ThreadStatus::Idle),
+                    resumable: true,
+                    connected: true,
+                    options: &self.options,
+                    selected_overrides: None,
+                    needs_session_for_options: false,
+                    commands: &[],
+                    queue: &[],
+                    usage: None,
+                    rate_limits: &self.rate_limits,
+                    active_model: None,
+                    has_cwd: true,
+                    new_thread: None,
+                },
+            );
+        }
+    }
+
+    let mut harness = Harness::with(
+        Setup::new().size(900, 320),
+        FilteredLimitsApp {
+            state: ComposerState::default(),
+            options: vec![model_opt],
+            rate_limits: limits,
+        },
+    );
+    harness.frame();
+    let labels: Vec<String> = harness
+        .all(Role::Label)
+        .into_iter()
+        .filter_map(|e| e.name().map(ToOwned::to_owned))
+        .collect();
+    assert!(
+        labels.iter().any(|l| l == "Gemini 7d") && labels.iter().any(|l| l == "Gemini 5h"),
+        "expected inline Gemini limits, got: {labels:?}"
+    );
+    assert!(
+        !labels.iter().any(|l| l.contains("Claude")),
+        "did not expect non-matching Claude limits inline, got: {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|l| l == "+2"),
+        "expected +2 indicator for hidden limits viewable in popover, got: {labels:?}"
     );
 }

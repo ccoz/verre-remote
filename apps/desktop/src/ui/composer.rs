@@ -11,6 +11,7 @@ use verre_proto::{
     Project, QueuedMessage, RateLimit, SlashCommand, ThreadStatus, ThreadUsage,
 };
 
+use crate::hosts::now_ms;
 use crate::theme::{semantics, SemanticColors};
 use crate::ui::{
     draw_agent_badge, draw_brain_icon, draw_project_monogram, normalize_path, short_path,
@@ -1242,7 +1243,7 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
                             });
                     });
 
-                // Bottom footer strip: left ProjectPicker (on New Thread) + right context % meter & rate-limits
+                // Bottom footer strip: left ProjectPicker (on New Thread) + right context size & rate-limits popovers
                 let context_stats = context_meter_stats(view.usage);
                 if view.new_thread.is_some()
                     || context_stats.is_some()
@@ -1251,11 +1252,12 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
                     let all_labels: Vec<&str> =
                         view.rate_limits.iter().map(|r| r.label.as_str()).collect();
                     let shown = headline_limits(view.rate_limits);
+                    let hidden_count = view.rate_limits.len().saturating_sub(shown.len());
                     ui.row()
                         .w_fill()
                         .px(4)
                         .pt(2)
-                        .gap(12)
+                        .gap(10)
                         .items_center()
                         .children(|ui| {
                             if let Some(ctrl) = view.new_thread {
@@ -1264,17 +1266,35 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
                             ui.spacer();
                             if let Some(ctx) = context_stats {
                                 let percent = ctx.percent;
-                                let ratio = (percent as f32 / 100.0).clamp(0.0, 1.0);
+                                let ratio = (percent.unwrap_or(0) as f32 / 100.0).clamp(0.0, 1.0);
                                 let track_ring = theme.muted_foreground.alpha(0.28);
-                                let (ring_color, val_color) = if percent >= 90 {
-                                    (theme.danger, theme.danger)
-                                } else if percent >= 80 {
-                                    (theme.warning, sem.warning_fg)
-                                } else {
-                                    (theme.muted_foreground, theme.foreground.alpha(0.84))
+                                let (ring_color, val_color) = match percent {
+                                    Some(p) if p >= 90 => (theme.danger, theme.danger),
+                                    Some(p) if p >= 80 => (theme.warning, sem.warning_fg),
+                                    _ => (theme.muted_foreground, theme.foreground.alpha(0.84)),
                                 };
-                                let (_, ctx_resp) =
-                                    ui.row().gap(5).items_center().children_with_response(|ui| {
+                                let inline_value =
+                                    match (percent, ctx.used_tokens, ctx.window_tokens) {
+                                        (Some(p), Some(u), Some(w)) => {
+                                            format!(
+                                                "{p}% · {}/{}",
+                                                format_tokens(u),
+                                                format_tokens(w)
+                                            )
+                                        }
+                                        (Some(p), _, _) => format!("{p}%"),
+                                        (None, Some(u), _) => format_tokens(u),
+                                        (None, None, _) => String::new(),
+                                    };
+                                let (_, ctx_resp) = ui
+                                    .row()
+                                    .px(6)
+                                    .py(3)
+                                    .gap(5)
+                                    .rounded_md()
+                                    .items_center()
+                                    .hover(|s| s.bg(theme.muted))
+                                    .children_with_response(|ui| {
                                         ui.canvas(14, 14).paint(move |p| {
                                             let (w, h) = p.size();
                                             let cx = w * 0.5;
@@ -1307,81 +1327,242 @@ pub fn show_composer(ui: &mut Ui<'_>, view: ComposerView<'_>) -> Option<Composer
                                             }
                                         });
                                         ui.text(t!("composer-context-short")).text_sm().muted();
-                                        ui.text(format!("{percent}%"))
-                                            .text_sm()
-                                            .font_medium()
-                                            .text_color(val_color);
+                                        if !inline_value.is_empty() {
+                                            ui.text(&inline_value)
+                                                .text_sm()
+                                                .font_medium()
+                                                .text_color(val_color);
+                                        }
                                     });
-                                let tooltip_text = match ctx.tokens {
-                                    Some((used_tokens, window_tokens)) => {
-                                        let used_fmt = format_tokens(used_tokens);
-                                        let win_fmt = format_tokens(window_tokens);
-                                        format!(
-                                            "{} · {}",
-                                            t!("composer-context-used", n = percent),
+                                let tooltip_text =
+                                    match (percent, ctx.used_tokens, ctx.window_tokens) {
+                                        (Some(p), Some(used_tokens), Some(window_tokens)) => {
+                                            let used_fmt = format_tokens(used_tokens);
+                                            let win_fmt = format_tokens(window_tokens);
+                                            format!(
+                                                "{} · {}",
+                                                t!("composer-context-used", n = p),
+                                                t!(
+                                                    "composer-context-tokens",
+                                                    used = used_fmt.as_str(),
+                                                    window = win_fmt.as_str()
+                                                ),
+                                            )
+                                        }
+                                        (Some(p), _, _) => {
+                                            t!("composer-context-used", n = p).to_string()
+                                        }
+                                        (None, Some(used_tokens), _) => {
+                                            let used_fmt = format_tokens(used_tokens);
                                             t!(
-                                                "composer-context-tokens",
-                                                used = used_fmt.as_str(),
-                                                window = win_fmt.as_str()
-                                            ),
-                                        )
-                                    }
-                                    None => t!("composer-context-used", n = percent).to_string(),
-                                };
+                                                "composer-context-tokens-only",
+                                                used = used_fmt.as_str()
+                                            )
+                                            .to_string()
+                                        }
+                                        (None, None, _) => t!("composer-context-short").to_string(),
+                                    };
                                 ui.tooltip_with(&ctx_resp, tooltip_text).side(Side::Top);
+                                ui.popover(&ctx_resp).side(Side::Top).w(240).children(|ui| {
+                                    ui.column().w_fill().gap(4).children(|ui| {
+                                        let heading = match (percent, ctx.used_tokens) {
+                                            (Some(p), _) => {
+                                                t!("composer-context-used", n = p).to_string()
+                                            }
+                                            (None, Some(u)) => {
+                                                let u_fmt = format_tokens(u);
+                                                t!(
+                                                    "composer-context-tokens-only",
+                                                    used = u_fmt.as_str()
+                                                )
+                                                .to_string()
+                                            }
+                                            (None, None) => {
+                                                t!("composer-context-short").to_string()
+                                            }
+                                        };
+                                        ui.text(heading)
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(val_color);
+                                        if let (Some(u), Some(w)) =
+                                            (ctx.used_tokens, ctx.window_tokens)
+                                        {
+                                            let u_fmt = format_tokens(u);
+                                            let w_fmt = format_tokens(w);
+                                            ui.text(t!(
+                                                "composer-context-tokens",
+                                                used = u_fmt.as_str(),
+                                                window = w_fmt.as_str()
+                                            ))
+                                            .mono()
+                                            .text_sm()
+                                            .muted();
+                                        }
+                                        if let Some(last) =
+                                            view.usage.and_then(|u| u.last_turn.as_ref())
+                                        {
+                                            if last.input.is_some() || last.output.is_some() {
+                                                let inp = format_tokens(last.input.unwrap_or(0));
+                                                let out = format_tokens(last.output.unwrap_or(0));
+                                                ui.text(t!(
+                                                    "item-turn-tokens",
+                                                    input = inp.as_str(),
+                                                    output = out.as_str()
+                                                ))
+                                                .text_sm()
+                                                .muted();
+                                            }
+                                        }
+                                    });
+                                });
                             }
 
-                            for (idx, rl) in shown.into_iter().enumerate() {
-                                ui.key(("rl", idx), |ui| {
-                                    let used = rl.used_percent.clamp(0.0, 100.0);
-                                    let remaining = (100.0 - used).clamp(0.0, 100.0).round() as u32;
-                                    let short = short_limit_label(&rl.label, &all_labels);
-                                    let track = sem.rate_track_bg;
-                                    let (fill, val_color) = if used >= 100.0 {
-                                        (theme.danger, theme.danger)
-                                    } else if used >= 80.0 {
-                                        (theme.warning, sem.warning_fg)
-                                    } else {
-                                        (sem.rate_fill_fg, theme.foreground.alpha(0.84))
-                                    };
-                                    let (_, chip_resp) =
-                                        ui.row().gap(6).items_center().children_with_response(
-                                            |ui| {
-                                                ui.text(&short).text_sm().muted();
-                                                ui.canvas(22, 6).paint(move |p| {
-                                                    let (w, h) = p.size();
-                                                    let bar_h = 3.5;
-                                                    let y = (h - bar_h) * 0.5;
-                                                    p.rounded(
-                                                        Rect::new(0.0, y, w, bar_h),
-                                                        bar_h * 0.5,
-                                                        track,
-                                                    );
-                                                    if remaining > 0 {
-                                                        let fw = (w * (remaining as f32 / 100.0))
-                                                            .max(3.0);
+                            if !shown.is_empty() {
+                                let (_, limits_resp) = ui
+                                    .row()
+                                    .px(6)
+                                    .py(3)
+                                    .gap(10)
+                                    .rounded_md()
+                                    .items_center()
+                                    .hover(|s| s.bg(theme.muted))
+                                    .children_with_response(|ui| {
+                                        for (idx, rl) in shown.iter().enumerate() {
+                                            ui.key(("rl", idx), |ui| {
+                                                let used = rl.used_percent.clamp(0.0, 100.0);
+                                                let remaining =
+                                                    (100.0 - used).clamp(0.0, 100.0).round() as u32;
+                                                let short =
+                                                    short_limit_label(&rl.label, &all_labels);
+                                                let track = sem.rate_track_bg;
+                                                let (fill, val_color) = if used >= 100.0 {
+                                                    (theme.danger, theme.danger)
+                                                } else if used >= 80.0 {
+                                                    (theme.warning, sem.warning_fg)
+                                                } else {
+                                                    (sem.rate_fill_fg, theme.foreground.alpha(0.84))
+                                                };
+                                                ui.row().gap(6).items_center().children(|ui| {
+                                                    ui.text(&short).text_sm().muted();
+                                                    ui.canvas(22, 6).paint(move |p| {
+                                                        let (w, h) = p.size();
+                                                        let bar_h = 3.5;
+                                                        let y = (h - bar_h) * 0.5;
                                                         p.rounded(
-                                                            Rect::new(0.0, y, fw, bar_h),
+                                                            Rect::new(0.0, y, w, bar_h),
                                                             bar_h * 0.5,
-                                                            fill,
+                                                            track,
                                                         );
+                                                        if remaining > 0 {
+                                                            let fw = (w
+                                                                * (remaining as f32 / 100.0))
+                                                                .max(3.0);
+                                                            p.rounded(
+                                                                Rect::new(0.0, y, fw, bar_h),
+                                                                bar_h * 0.5,
+                                                                fill,
+                                                            );
+                                                        }
+                                                    });
+                                                    ui.text(format!("{remaining}%"))
+                                                        .text_sm()
+                                                        .font_medium()
+                                                        .text_color(val_color);
+                                                });
+                                            });
+                                        }
+                                        if hidden_count > 0 {
+                                            ui.text(format!("+{hidden_count}")).text_sm().muted();
+                                        }
+                                    });
+
+                                ui.popover(&limits_resp)
+                                    .side(Side::Top)
+                                    .w(340)
+                                    .children(|ui| {
+                                        let now = now_ms();
+                                        let external =
+                                            view.agent.is_some_and(|a| a.rate_limits_external);
+                                        let from_live = !external
+                                            && view
+                                                .usage
+                                                .is_some_and(|u| !u.rate_limits.is_empty());
+                                        let updated_at = if from_live {
+                                            None
+                                        } else {
+                                            view.agent.and_then(|a| a.rate_limits_updated_at)
+                                        };
+                                        let source_label = if external {
+                                            view.agent.and_then(|a| a.rate_limits_source.as_deref())
+                                        } else {
+                                            None
+                                        };
+                                        let provider_label = if !external {
+                                            view.agent.and_then(|a| a.auth.provider.as_deref())
+                                        } else {
+                                            None
+                                        };
+
+                                        ui.column().w_fill().gap(8).children(|ui| {
+                                            ui.row().w_fill().items_center().children(|ui| {
+                                                ui.text(t!("usage-limits-title"))
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .w_fill();
+                                                ui.text(view.rate_limits.len().to_string())
+                                                    .text_sm()
+                                                    .muted();
+                                            });
+                                            ui.separator();
+                                            ui.scroll().w_fill().max_h(280).children(|ui| {
+                                                ui.column().w_fill().gap(8).children(|ui| {
+                                                    for (idx, rl) in
+                                                        view.rate_limits.iter().enumerate()
+                                                    {
+                                                        ui.key(("rl-pop", idx), |ui| {
+                                                            render_rate_limit_detail_row(
+                                                                ui, rl, now, &sem,
+                                                            );
+                                                        });
                                                     }
                                                 });
-                                                ui.text(format!("{remaining}%"))
-                                                    .text_sm()
-                                                    .font_medium()
-                                                    .text_color(val_color);
-                                            },
-                                        );
-                                    ui.tooltip_with(
-                                        &chip_resp,
-                                        format!(
-                                            "{}: {}% remaining ({:.0}% used)",
-                                            rl.label, remaining, used
-                                        ),
-                                    )
-                                    .side(Side::Top);
-                                });
+                                            });
+
+                                            let age_text = format_snapshot_age(updated_at, now);
+                                            let has_meta = source_label
+                                                .is_some_and(|s| !s.is_empty())
+                                                || age_text.is_some()
+                                                || (source_label.is_none()
+                                                    && provider_label
+                                                        .is_some_and(|p| !p.is_empty()));
+                                            if has_meta {
+                                                ui.separator();
+                                                ui.column().w_fill().gap(2).children(|ui| {
+                                                    if let Some(src) =
+                                                        source_label.filter(|s| !s.is_empty())
+                                                    {
+                                                        ui.text(src).text_sm().muted();
+                                                    }
+                                                    if let Some(age) = age_text {
+                                                        ui.text(age).text_sm().muted();
+                                                    }
+                                                    if source_label.is_none() {
+                                                        if let Some(prov) =
+                                                            provider_label.filter(|p| !p.is_empty())
+                                                        {
+                                                            ui.text(t!(
+                                                                "usage-routed-via",
+                                                                provider = prov
+                                                            ))
+                                                            .text_sm()
+                                                            .muted();
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        });
+                                    });
                             }
                         });
                 }
@@ -1707,36 +1888,145 @@ fn replace_trailing_at(draft: &mut String, replacement: &str) {
     }
 }
 
-/// Context usage for the composer's ring meter, supporting both token counts and direct
-/// percentages (e.g. Kiro) matching native Verre's `contextLevel`.
+/// Context usage for the composer's ring meter, supporting token counts, direct
+/// percentages (e.g. Kiro), and token-only display when context window is unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextMeterStats {
-    pub percent: u32,
-    pub tokens: Option<(u64, u64)>,
+    pub percent: Option<u32>,
+    pub used_tokens: Option<u64>,
+    pub window_tokens: Option<u64>,
 }
 
-/// Computes context level from `ThreadUsage`, matching native Verre's `contextLevel`.
+/// Computes context level from `ThreadUsage`, supporting `context_used`, `context_percent`,
+/// and `input` fallbacks across all agents.
 pub fn context_meter_stats(usage: Option<&ThreadUsage>) -> Option<ContextMeterStats> {
     let usage = usage?;
-    let last = usage.last_turn.as_ref()?;
-    let used = last.context_used;
-    let window = last
-        .context_window
-        .or_else(|| usage.total.as_ref().and_then(|t| t.context_window));
-    if let (Some(used), Some(window)) = (used, window) {
-        if used > 0 && window > 0 {
-            let ratio = (used as f64 / window as f64).clamp(0.0, 1.0);
-            let percent = (ratio * 100.0).round() as u32;
-            return Some(ContextMeterStats {
-                percent,
-                tokens: Some((used, window)),
-            });
-        }
+    let last = usage.last_turn.as_ref().or(usage.total.as_ref())?;
+    let window = last.context_window.filter(|&w| w > 0).or_else(|| {
+        usage
+            .total
+            .as_ref()
+            .and_then(|t| t.context_window)
+            .filter(|&w| w > 0)
+    });
+    let explicit_used = last.context_used.filter(|&u| u > 0);
+    let fallback_input = last.input.filter(|&u| u > 0);
+
+    if let (Some(used), Some(win)) = (explicit_used, window) {
+        let ratio = (used as f64 / win as f64).clamp(0.0, 1.0);
+        let percent = (ratio * 100.0).round() as u32;
+        return Some(ContextMeterStats {
+            percent: Some(percent),
+            used_tokens: Some(used),
+            window_tokens: Some(win),
+        });
     }
-    last.context_percent.map(|pct| ContextMeterStats {
-        percent: u32::from(pct.min(100)),
-        tokens: None,
-    })
+    if let Some(pct) = last.context_percent {
+        return Some(ContextMeterStats {
+            percent: Some(u32::from(pct.min(100))),
+            used_tokens: explicit_used.or(fallback_input),
+            window_tokens: window,
+        });
+    }
+    if let (Some(used), Some(win)) = (fallback_input, window) {
+        let ratio = (used as f64 / win as f64).clamp(0.0, 1.0);
+        let percent = (ratio * 100.0).round() as u32;
+        return Some(ContextMeterStats {
+            percent: Some(percent),
+            used_tokens: Some(used),
+            window_tokens: Some(win),
+        });
+    }
+    explicit_used
+        .or(fallback_input)
+        .map(|used| ContextMeterStats {
+            percent: None,
+            used_tokens: Some(used),
+            window_tokens: window,
+        })
+}
+
+fn format_span(ms: i64) -> String {
+    let minutes = ((ms.max(0) + 30_000) / 60_000).max(1);
+    if minutes < 60 {
+        format!("{minutes}m")
+    } else if minutes < 24 * 60 {
+        format!("{}h", (minutes + 30) / 60)
+    } else {
+        format!("{}d", (minutes + 720) / (24 * 60))
+    }
+}
+
+pub fn format_rate_limit_reset(resets_at: Option<i64>, now: i64) -> Option<String> {
+    let ts = resets_at?;
+    if ts <= now {
+        Some(t!("usage-reset-done").to_string())
+    } else {
+        let span = format_span(ts - now);
+        Some(t!("usage-resets-in", time = span.as_str()).to_string())
+    }
+}
+
+pub fn format_snapshot_age(updated_at: Option<i64>, now: i64) -> Option<String> {
+    let ts = updated_at?;
+    let age = (now - ts).max(0);
+    if age < 60_000 {
+        Some(t!("usage-updated-now").to_string())
+    } else {
+        let span = format_span(age);
+        Some(t!("usage-updated-ago", time = span.as_str()).to_string())
+    }
+}
+
+pub fn render_rate_limit_detail_row(
+    ui: &mut Ui<'_>,
+    rl: &RateLimit,
+    now: i64,
+    sem: &SemanticColors,
+) {
+    let theme = ui.theme();
+    let used = rl.used_percent.clamp(0.0, 100.0);
+    let used_int = used.round() as u32;
+    let remaining = (100.0 - used).clamp(0.0, 100.0).round() as u32;
+    let track = sem.rate_track_bg;
+    let (fill, val_color) = if used >= 100.0 {
+        (theme.danger, theme.danger)
+    } else if used >= 80.0 {
+        (theme.warning, sem.warning_fg)
+    } else {
+        (sem.rate_fill_fg, theme.foreground.alpha(0.88))
+    };
+    let reset_text = format_rate_limit_reset(rl.resets_at, now);
+
+    ui.column().w_fill().gap(3).children(|ui| {
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.text(&rl.label).text_sm().truncate().w_fill();
+            ui.canvas(44, 6).paint(move |p| {
+                let (w, h) = p.size();
+                let bar_h = 3.5;
+                let y = (h - bar_h) * 0.5;
+                p.rounded(Rect::new(0.0, y, w, bar_h), bar_h * 0.5, track);
+                if remaining > 0 {
+                    let fw = (w * (remaining as f32 / 100.0)).max(3.0);
+                    p.rounded(Rect::new(0.0, y, fw, bar_h), bar_h * 0.5, fill);
+                }
+            });
+            ui.text(t!("usage-remaining", n = remaining))
+                .text_sm()
+                .font_medium()
+                .text_color(val_color);
+        });
+        ui.row().w_fill().items_center().children(|ui| {
+            ui.text(t!("usage-used", n = used_int)).text_sm().muted();
+            ui.spacer();
+            if let Some(reset) = reset_text {
+                ui.text(reset).text_sm().muted();
+            }
+        });
+        if let Some(detail) = rl.detail.as_deref().filter(|d| !d.trim().is_empty()) {
+            ui.text(detail).text_sm().muted().truncate().w_fill();
+        }
+    });
 }
 
 /// Formats a token count cleanly (e.g. `420`, `14.6k`, `272k`, `1.0M`), matching Verre's `formatTokens`.

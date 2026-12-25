@@ -56,6 +56,13 @@ impl ThreadTimeline {
         let mut items = open.items;
         items.sort_by_key(|item| item.ordinal);
         let index = rebuild_index(&items);
+        let mut usage = open.usage;
+        if usage.last_turn.is_none() {
+            usage.last_turn = items.iter().rev().find_map(|item| match &item.kind {
+                ItemKind::TurnEnd { usage, .. } => usage.clone(),
+                _ => None,
+            });
+        }
         Self {
             thread: open.thread,
             items,
@@ -63,7 +70,7 @@ impl ThreadTimeline {
             seq: open.seq,
             options: open.options,
             commands: open.commands,
-            usage: open.usage,
+            usage,
             queue: open.queue,
             side_answers: open.side_answers,
             index,
@@ -150,7 +157,15 @@ impl ThreadTimeline {
                 ApplyOutcome::Applied
             }
             ThreadEvent::Usage { usage } => {
-                self.usage = usage;
+                if usage.last_turn.is_some() {
+                    self.usage.last_turn = usage.last_turn;
+                }
+                if usage.total.is_some() {
+                    self.usage.total = usage.total;
+                }
+                if !usage.rate_limits.is_empty() {
+                    self.usage.rate_limits = usage.rate_limits;
+                }
                 ApplyOutcome::Applied
             }
             ThreadEvent::Queue { messages } => {

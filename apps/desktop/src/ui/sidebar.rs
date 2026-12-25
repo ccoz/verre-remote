@@ -7,7 +7,10 @@ use verre_proto::{rpc::SearchHit, AgentInfo, Project, ThreadStatus, ThreadSummar
 use crate::{
     hosts::{now_ms, HostProfile},
     theme::semantics,
-    ui::{draw_agent_badge, draw_verre_mark, format_relative_time, is_quick_chat, normalize_path},
+    ui::{
+        composer::{format_snapshot_age, render_rate_limit_detail_row},
+        draw_agent_badge, draw_verre_mark, format_relative_time, is_quick_chat, normalize_path,
+    },
 };
 
 pub enum SidebarAction {
@@ -585,7 +588,7 @@ pub fn show_sidebar(ui: &mut Ui<'_>, view: SidebarView<'_>) -> Option<SidebarAct
                     .response();
                 ui.popover(&usage_btn)
                     .side(Side::Top)
-                    .w(280)
+                    .w(340)
                     .children(|ui| {
                         ui.column().w_fill().gap(8).children(|ui| {
                             ui.text(t!("sidebar-usage-tooltip"))
@@ -602,30 +605,45 @@ pub fn show_sidebar(ui: &mut Ui<'_>, view: SidebarView<'_>) -> Option<SidebarAct
                                     .muted()
                                     .w_fill();
                             } else {
-                                for agent in with_limits {
-                                    ui.key(&agent.id, |ui| {
-                                        ui.column().w_fill().gap(4).children(|ui| {
-                                            ui.row().gap(6).items_center().children(|ui| {
-                                                draw_agent_badge(ui, &agent.id, 14.0);
-                                                ui.text(&agent.name).text_sm().font_medium();
-                                            });
-                                            for rl in &agent.rate_limits {
-                                                let pct = rl.used_percent.clamp(0.0, 100.0);
-                                                ui.row().w_fill().gap(8).items_center().children(
-                                                    |ui| {
-                                                        ui.text(&rl.label)
-                                                            .text_sm()
-                                                            .muted()
-                                                            .w_fill();
-                                                        ui.text(format!("{pct:.0}%"))
-                                                            .text_sm()
-                                                            .mono();
-                                                    },
-                                                );
+                                ui.scroll().w_fill().max_h(320).children(|ui| {
+                                    ui.column().w_fill().gap(10).children(|ui| {
+                                        for (a_idx, agent) in with_limits.iter().enumerate() {
+                                            if a_idx > 0 {
+                                                ui.separator();
                                             }
-                                        });
+                                            ui.key(&agent.id, |ui| {
+                                                ui.column().w_fill().gap(6).children(|ui| {
+                                                    ui.row()
+                                                        .w_fill()
+                                                        .gap(6)
+                                                        .items_center()
+                                                        .children(|ui| {
+                                                            draw_agent_badge(ui, &agent.id, 14.0);
+                                                            ui.text(&agent.name)
+                                                                .text_sm()
+                                                                .font_medium()
+                                                                .w_fill();
+                                                            if let Some(age) = format_snapshot_age(
+                                                                agent.rate_limits_updated_at,
+                                                                now,
+                                                            ) {
+                                                                ui.text(age).text_sm().muted();
+                                                            }
+                                                        });
+                                                    for (r_idx, rl) in
+                                                        agent.rate_limits.iter().enumerate()
+                                                    {
+                                                        ui.key(("sb-rl", r_idx), |ui| {
+                                                            render_rate_limit_detail_row(
+                                                                ui, rl, now, &sem,
+                                                            );
+                                                        });
+                                                    }
+                                                });
+                                            });
+                                        }
                                     });
-                                }
+                                });
                             }
                         });
                     });

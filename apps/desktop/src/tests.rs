@@ -1542,8 +1542,9 @@ fn composer_renders_context_percent_meter_and_slash_command_autocomplete() {
     assert_eq!(
         context_meter_stats(Some(&usage)),
         Some(ContextMeterStats {
-            percent: 18,
-            tokens: Some((48_960, 272_000)),
+            percent: Some(18),
+            used_tokens: Some(48_960),
+            window_tokens: Some(272_000),
         })
     );
     assert_eq!(format_tokens(420), "420");
@@ -1616,8 +1617,11 @@ fn composer_renders_context_percent_meter_and_slash_command_autocomplete() {
         .filter_map(|e| e.name().map(ToOwned::to_owned))
         .collect();
     assert!(
-        labels.iter().any(|l| l == "Context") && labels.iter().any(|l| l == "18%"),
-        "expected Context 18% meter beneath composer, got: {labels:?}"
+        labels.iter().any(|l| l == "Context")
+            && labels
+                .iter()
+                .any(|l| l.contains("18%") && l.contains("49.0k/272k")),
+        "expected Context 18% · 49.0k/272k meter beneath composer, got: {labels:?}"
     );
     assert!(
         labels.iter().any(|l| l == "92%"),
@@ -2703,8 +2707,32 @@ fn verre_v0_8_diff_headers_context_percent_and_leaving_commands() {
     assert_eq!(
         context_meter_stats(Some(&pct_usage)),
         Some(ContextMeterStats {
-            percent: 42,
-            tokens: None,
+            percent: Some(42),
+            used_tokens: Some(10),
+            window_tokens: None,
+        })
+    );
+
+    // Custom/proxy model reporting tokens without a known context window still displays size
+    let tokens_only_usage = ThreadUsage {
+        last_turn: Some(TokenUsage {
+            input: Some(12_000),
+            cached_input: None,
+            output: Some(300),
+            reasoning: None,
+            context_used: Some(45_000),
+            context_window: None,
+            context_percent: None,
+        }),
+        total: None,
+        rate_limits: vec![],
+    };
+    assert_eq!(
+        context_meter_stats(Some(&tokens_only_usage)),
+        Some(ContextMeterStats {
+            percent: None,
+            used_tokens: Some(45_000),
+            window_tokens: None,
         })
     );
 
